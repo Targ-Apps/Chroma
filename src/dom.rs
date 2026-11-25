@@ -124,6 +124,15 @@ pub fn clear_children(parent: &web_sys::Node) {
 
 /// Replaces the content of a dynamic slot with the evaluated value.
 pub fn replace_slot_content(doc: &web_sys::Document, slot: &web_sys::Element, value: &JsValue) {
+    #[cfg(feature = "perf-dom")]
+    if (value.is_string() || value.as_f64().is_some()) && slot.child_nodes().length() == 1 {
+        if let Some(child) = slot.first_child() {
+            if child.node_type() == web_sys::Node::TEXT_NODE {
+                child.set_node_value(Some(&to_display_string(value)));
+                return;
+            }
+        }
+    }
     clear_children(slot);
     append_child_value(doc, slot, value).ok();
 }

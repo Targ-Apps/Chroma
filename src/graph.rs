@@ -10,12 +10,34 @@ pub type BindingId = usize;
 /// so every read made under it is discarded without subscribing.
 pub const UNTRACKED: BindingId = BindingId::MAX;
 
+#[cfg(feature = "perf-snapshot")]
+#[derive(Default)]
+pub(crate) struct SubscriberSnapshot {
+    inline: [BindingId; 8],
+    len: usize,
+    overflow: Vec<BindingId>,
+}
+#[cfg(feature = "perf-snapshot")]
+impl IntoIterator for SubscriberSnapshot {
+    type Item = BindingId;
+    type IntoIter = std::iter::Chain<
+        std::iter::Take<std::array::IntoIter<BindingId, 8>>,
+        std::vec::IntoIter<BindingId>,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.inline.into_iter().take(self.len).chain(self.overflow)
+    }
+}
+
+
 #[derive(Default)]
 pub struct DepGraph {
     /// Per signal: subscribed bindings.
     subscribers: Vec<Vec<BindingId>>,
     /// Per binding: signals it read during its last evaluation.
     dependencies: Vec<Vec<SignalId>>,
+    #[cfg(feature = "perf-deps")]
+    seen: Vec<std::collections::HashSet<SignalId>>,
     /// Stack of bindings under evaluation (the top one registers reads).
     tracking: Vec<BindingId>,
 }
@@ -28,6 +50,8 @@ impl DepGraph {
 
     pub fn add_binding(&mut self) -> BindingId {
         self.dependencies.push(Vec::new());
+        #[cfg(feature = "perf-deps")]
+        self.seen.push(std::collections::HashSet::new());
         self.dependencies.len() - 1
     }
 
@@ -43,7 +67,16 @@ impl DepGraph {
         if deps.last() == Some(&signal) {
             return;
         }
-        if !deps.contains(&signal) {
+        #[cfg(feature = "perf-deps")]
+        let duplicate = {
+            let seen = &mut self.seen[binding];
+            if seen.capacity() > 0 { !seen.insert(signal) }
+            else if deps.len() >= 32 { seen.extend(deps.iter().copied()); !seen.insert(signal) }
+            else { deps.contains(&signal) }
+        };
+        #[cfg(not(feature = "perf-deps"))]
+        let duplicate = deps.contains(&signal);
+        if !duplicate {
             deps.push(signal);
             if let Some(subs) = self.subscribers.get_mut(signal) {
                 subs.push(binding);
@@ -54,11 +87,16 @@ impl DepGraph {
     /// Opens a binding's tracking scope, discarding its dependencies from the
     /// previous evaluation (they may have changed).
     pub fn begin_tracking(&mut self, binding: BindingId) {
+        #[cfg(feature = "perf-deps")]
+        if let Some(seen) = self.seen.get_mut(binding) { seen.clear(); }
         if let Some(deps) = self.dependencies.get_mut(binding) {
+            #[cfg(feature = "perf-deps")]
+            for signal in deps.drain(..) {
+                if let Some(subs) = self.subscribers.get_mut(signal) { subs.retain(|&b| b != binding); }
+            }
+            #[cfg(not(feature = "perf-deps"))]
             for signal in std::mem::take(deps) {
-                if let Some(subs) = self.subscribers.get_mut(signal) {
-                    subs.retain(|&b| b != binding);
-                }
+                if let Some(subs) = self.subscribers.get_mut(signal) { subs.retain(|&b| b != binding); }
             }
         }
         self.tracking.push(binding);
@@ -77,8 +115,21 @@ impl DepGraph {
 
     /// Snapshot of bindings to notify after a signal write (cloned so notification
     /// can run bindings without holding the runtime borrow).
+    #[cfg(not(feature = "perf-snapshot"))]
     pub(crate) fn subscriber_snapshot(&self, signal: SignalId) -> Vec<BindingId> {
         self.subscribers.get(signal).cloned().unwrap_or_default()
+    }
+    #[cfg(feature = "perf-snapshot")]
+    pub(crate) fn subscriber_snapshot(&self, signal: SignalId) -> SubscriberSnapshot {
+        let subs = self.subscribers.get(signal).map(Vec::as_slice).unwrap_or_default();
+        let mut out = SubscriberSnapshot::default();
+        if subs.len() <= out.inline.len() {
+            out.inline[..subs.len()].copy_from_slice(subs);
+            out.len = subs.len();
+        } else {
+            out.overflow = subs.to_vec();
+        }
+        out
     }
 }
 
@@ -86,8 +137,30 @@ impl DepGraph {
 mod tests {
     use super::*;
 
+    #[test]
+    fn subscriber_snapshot_preserves_order_and_survives_graph_changes() {
+        for count in [0, 1, 7, 8, 9, 256] {
+            let mut graph = DepGraph::default();
+            let signal = graph.add_signal();
+            for _ in 0..count {
+                let binding = graph.add_binding();
+                graph.begin_tracking(binding);
+                graph.track_read(signal);
+                graph.end_tracking();
+            }
+            let snapshot = graph.subscriber_snapshot(signal);
+            for binding in 0..count {
+                graph.begin_tracking(binding);
+                graph.end_tracking();
+            }
+            assert_eq!(snapshot.into_iter().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
+            assert_eq!(graph.subscriber_snapshot(signal).into_iter().count(), 0);
+        }
+    }
+
+
     fn subscribers_snapshot(g: &DepGraph, signal: SignalId) -> Vec<BindingId> {
-        g.subscriber_snapshot(signal)
+        g.subscriber_snapshot(signal).into_iter().collect()
     }
 
     #[test]
@@ -219,5 +292,34 @@ mod tests {
         g.end_tracking();
 
         assert_eq!(subscribers_snapshot(&g, s), vec![b1, b2]);
+    }
+}
+
+#[cfg(test)]
+mod performance_regressions {
+    use super::*;
+    #[test]
+    fn threshold_nested_untracked_and_dependency_removal() {
+        for n in [1,31,32,33,128] {
+            let mut graph=DepGraph::default();
+            let signals:Vec<_>=(0..n).map(|_|graph.add_signal()).collect();
+            let parent=graph.add_binding();let child=graph.add_binding();
+            graph.begin_tracking(parent);
+            for &s in &signals {graph.track_read(s);}
+            graph.begin_tracking(child);graph.track_read(signals[0]);graph.end_tracking();
+            for &s in signals.iter().rev(){graph.track_read(s);}
+            graph.end_tracking();
+            assert_eq!(graph.dependencies[parent],signals);
+            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![parent,child]);
+            let capacity=graph.dependencies[parent].capacity();
+            graph.begin_tracking(parent);graph.end_tracking();
+            assert!(graph.dependencies[parent].is_empty());
+            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![child]);
+            #[cfg(feature="perf-deps")]
+            assert_eq!(graph.dependencies[parent].capacity(),capacity);
+            let _=capacity;
+            graph.begin_tracking(UNTRACKED);graph.track_read(signals[0]);graph.end_tracking();
+            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![child]);
+        }
     }
 }

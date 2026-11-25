@@ -31,6 +31,8 @@ struct Binding {
     expr: js_sys::Function,
     target: BindingTarget,
     cleanup: Option<js_sys::Function>,
+    #[cfg(feature = "perf-active" )]
+    active: bool,
 }
 
 #[derive(Default)]
@@ -91,10 +93,10 @@ pub fn write_signal(id: SignalId, value: JsValue) {
         let mut rt = rt.borrow_mut();
         let Some(slot) = rt.values.get_mut(id) else {
             crate::trace::log_error(&format!("chroma: signal {id} does not exist"));
-            return Vec::new();
+            return Default::default();
         };
         if js_sys::Object::is(slot, &value) {
-            return Vec::new();
+            return Default::default();
         }
         *slot = value;
         rt.graph.subscriber_snapshot(id)
@@ -113,6 +115,8 @@ pub fn create_binding(expr: js_sys::Function, target: BindingTarget) {
             expr,
             target,
             cleanup: None,
+            #[cfg(feature = "perf-active" )]
+            active: false,
         });
         rt.graph.add_binding()
     });
@@ -132,7 +136,18 @@ fn run_binding(id: BindingId) {
     // trap, with no indication of which component or binding caused it.
     // Detecting the binding is already on the tracking stack turns that
     // crash into a single, traceable diagnostic instead.
-    if RUNTIME.with(|rt| rt.borrow().graph.is_evaluating(id)) {
+    #[cfg(feature = "perf-active")]
+    let reentrant = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.bindings.get_mut(id).map(|b| {
+            let was_active = b.active;
+            b.active = true;
+            was_active
+        }).unwrap_or(false)
+    });
+    #[cfg(not(feature = "perf-active"))]
+    let reentrant = RUNTIME.with(|rt| rt.borrow().graph.is_evaluating(id));
+    if reentrant {
         crate::trace::log_error(&format!(
             "chroma: update loop — binding #{id} wrote to a signal it depends on while still \
              evaluating, re-triggering itself before finishing. Skipped the re-entrant run to \
@@ -171,6 +186,10 @@ fn run_binding(id: BindingId) {
             crate::trace::log_error_with("chroma: error evaluating a binding:", &err);
         }
     }
+    #[cfg(feature = "perf-active")]
+    RUNTIME.with(|rt| {
+        if let Some(binding) = rt.borrow_mut().bindings.get_mut(id) { binding.active = false; }
+    });
 }
 
 fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
@@ -453,4 +472,12 @@ mod tests {
         assert_eq!(to_display_string(&JsValue::from_f64(3.5)), "3.5");
         assert_eq!(to_display_string(&JsValue::from_bool(true)), "true");
     }
+}
+
+#[cfg(feature = "perf-probe")]
+pub(crate) fn perf_counts() -> js_sys::Array {
+    RUNTIME.with(|rt| {
+        let rt=rt.borrow();
+        js_sys::Array::of2(&JsValue::from_f64(rt.values.len() as f64),&JsValue::from_f64(rt.bindings.len() as f64))
+    })
 }
