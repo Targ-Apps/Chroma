@@ -100,9 +100,16 @@ __export(fs_wrapper_exports, {
   createDefaultTauriFsAdapter: () => createDefaultTauriFsAdapter
 });
 function resolveRelativePath(basePath, path) {
+  assertRelativePath(path);
   const normalizedBase = normalizePath(basePath.replace(/^\.\//, ""));
   const normalizedPath = normalizePath(path);
   return normalizedBase ? normalizedPath ? `${normalizedBase}/${normalizedPath}` : normalizedBase : normalizedPath;
+}
+function assertRelativePath(path) {
+  const normalizedSeparators = path.trim().replace(/\\/g, "/");
+  if (normalizedSeparators.startsWith("/") || /^[a-z]:/i.test(normalizedSeparators) || normalizedSeparators.split("/").includes("..")) {
+    throw new Error("Path escapes the app data directory.");
+  }
 }
 async function loadTauriFs() {
   try {
@@ -559,6 +566,7 @@ function createIndexedDbStorage(options) {
 // src/bridge/post-message-adapter.ts
 var CHANNEL = "chroma-fs";
 var requestCounter = 0;
+var bridgeStates = /* @__PURE__ */ new WeakMap();
 function nextId() {
   requestCounter += 1;
   return `${Date.now()}-${requestCounter}`;
@@ -584,38 +592,57 @@ function getTargetWindow() {
   }
   return window.parent;
 }
-function createPostMessageAdapter() {
-  const pending = /* @__PURE__ */ new Map();
-  if (typeof window !== "undefined") {
-    window.addEventListener("message", (event) => {
-      const data = event.data;
-      if (!data || data.channel !== CHANNEL || !data.id) {
-        return;
-      }
-      const handler = pending.get(data.id);
-      if (!handler) {
-        return;
-      }
-      pending.delete(data.id);
-      if (data.ok) {
-        handler.resolve(data.result);
-      } else {
-        handler.reject(new Error(data.error ?? "Chroma-Fs bridge request failed."));
-      }
-    });
+function getBridgeState(sourceWindow) {
+  const existing = bridgeStates.get(sourceWindow);
+  if (existing) return existing;
+  const state = { pending: /* @__PURE__ */ new Map() };
+  sourceWindow.addEventListener("message", (event) => {
+    if (event.source !== sourceWindow.parent) return;
+    const data = event.data;
+    if (!data || data.channel !== CHANNEL || typeof data.id !== "string" || data.id.length === 0 || typeof data.ok !== "boolean") {
+      return;
+    }
+    const request = state.pending.get(data.id);
+    if (!request || request.targetOrigin !== "*" && event.origin !== request.targetOrigin) {
+      return;
+    }
+    state.pending.delete(data.id);
+    clearTimeout(request.timeout);
+    if (data.ok) {
+      request.resolve(data.result);
+    } else {
+      request.reject(new Error(data.error ?? "Chroma-Fs bridge request failed."));
+    }
+  });
+  bridgeStates.set(sourceWindow, state);
+  return state;
+}
+function createPostMessageAdapter(options = {}) {
+  const { targetOrigin = "*", timeoutMs = 1e4 } = options;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError("postMessage bridge timeoutMs must be a finite number greater than 0.");
   }
+  const sourceWindow = typeof window === "undefined" ? null : window;
+  const state = sourceWindow ? getBridgeState(sourceWindow) : null;
   function send(op, args = {}) {
     const id = nextId();
     const message = { channel: CHANNEL, id, op, args };
     return new Promise((resolve, reject) => {
-      pending.set(id, {
+      const timeout = setTimeout(() => {
+        if (!state?.pending.delete(id)) return;
+        reject(new Error(`Chroma-Fs bridge request timed out after ${timeoutMs} ms (${op}).`));
+      }, timeoutMs);
+      state?.pending.set(id, {
         resolve: (value) => resolve(value),
-        reject
+        reject,
+        targetOrigin,
+        timeout
       });
       try {
-        getTargetWindow().postMessage(message, "*");
+        getTargetWindow().postMessage(message, targetOrigin);
       } catch (error) {
-        pending.delete(id);
+        state?.pending.delete(id);
+        clearTimeout(timeout);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
@@ -634,10 +661,10 @@ function createPostMessageAdapter() {
     async writeTextFile(path, data) {
       await send("writeTextFile", { path, data });
     },
-    async remove(path, options) {
+    async remove(path, options2) {
       await send("remove", {
         path,
-        recursive: options?.recursive ?? false
+        recursive: options2?.recursive ?? false
       });
     },
     async exists(path) {
@@ -646,10 +673,10 @@ function createPostMessageAdapter() {
     async readDir(path) {
       return send("readDir", { path });
     },
-    async mkdir(path, options) {
+    async mkdir(path, options2) {
       await send("mkdir", {
         path,
-        recursive: options?.recursive ?? false
+        recursive: options2?.recursive ?? false
       });
     },
     async stat(path) {

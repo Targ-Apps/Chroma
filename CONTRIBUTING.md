@@ -14,8 +14,8 @@ cargo test
 
 ## Versioning
 
-The canonical version is the single line in `VERSION`; `Cargo.toml` `[package].version` must match it. Bump it in the same change as any engine or CLI modification (patch: fix, minor: feature, major: breaking). Full policy: [Versioning](https://docs.targapps.xyz/docs/chroma/contributing/versioning).
+The canonical version is the single line in `VERSION`; `Cargo.toml` `[package].version` must match it. Bump it in the same change as any engine or CLI modification (patch: fix, minor: feature, major: breaking).
 
 ## Tests
 
-See [Testing](https://docs.targapps.xyz/docs/chroma/contributing/testing).
+Run engine tests with `cargo test`.

@@ -1,4 +1,4 @@
-# Chroma CLI (Windows) — provisions the toolchain and scaffolds/builds
+﻿# Chroma CLI (Windows) — provisions the toolchain and scaffolds/builds
 # Chroma apps. Run `.\chroma.ps1 install` once from a checkout of the repo;
 # afterwards the `chroma` command is available system-wide.
 #
@@ -160,6 +160,10 @@ function Show-Usage {
     Write-HelpBody 'Compile and package into chroma.json outDir (default dist\; wiped each run).'
     Write-HelpKv 'When' 'Before deploy, preview, or Desktop zip import'
     Write-HelpKv 'Needs' 'Only the chroma CLI: no Node, no npm, no node_modules'
+
+    Write-HelpCmd 'lint --project [dir] [--json]'
+    Write-HelpBody 'Run the bundled project, plugin and .chr syntax rules.'
+    Write-HelpKv 'Needs' 'Node.js 20 or newer; no npm or npx'
 
     Write-HelpCmd 'validate'
     Write-HelpBody 'Validate chroma.json (schema + structure); warns about node_modules, package.json dependencies and compile scripts\.'
@@ -426,11 +430,28 @@ function Install-Chroma {
     }
 
     Info "Installing the dev-server binary (engine)..."
-    $enginePrebuilt = Join-Path $CliDir "engine-server/engine.exe"
-    if (-not (Test-Path $enginePrebuilt)) { Fail "Prebuilt binary not found at $enginePrebuilt." }
+    $engineArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) {
+        'X64' { 'x64' }
+        'Arm64' { 'arm64' }
+        default { Fail "Unsupported engine architecture: $($_). Supported architectures are x64 and arm64." }
+    }
+    $engineName = "engine-windows-$engineArch.exe"
+    $enginePrebuilt = Join-Path $CliDir "engine-server/$engineName"
+    if (-not (Test-Path $enginePrebuilt)) { Fail "Prebuilt engine for Windows/$engineArch not found at $enginePrebuilt. This platform is not included in this CLI package." }
     New-Item -ItemType Directory -Force -Path $ChromaBin | Out-Null
     Copy-Item -Force $enginePrebuilt $ChromaEngineBin
     Ok "engine.exe ready at $ChromaEngineBin"
+
+    $linterPrebuilt = Join-Path $CliDir "bin/chroma-lint.mjs"
+    if (-not (Test-Path -LiteralPath $linterPrebuilt) -and $monorepoMode) {
+        $linterPrebuilt = Join-Path $CliDir "../../Chroma-Linter/dist/chroma-lint-standalone.mjs"
+    }
+    if (Test-Path -LiteralPath $linterPrebuilt -PathType Leaf) {
+        Copy-Item -Force $linterPrebuilt (Join-Path $ChromaBin "chroma-lint.mjs")
+        Ok "Standalone linter ready at $(Join-Path $ChromaBin 'chroma-lint.mjs')"
+    } else {
+        Warn "Standalone linter bundle not found; chroma lint will be unavailable until the CLI package includes it."
+    }
 
     Info "Copying templates..."
     if (Test-Path $ChromaTemplates) { Remove-Item -Recurse -Force $ChromaTemplates }
@@ -774,6 +795,22 @@ function Warn-NodeLeftovers {
     }
 }
 
+function Invoke-ChromaLint {
+    param([string[]]$Arguments)
+
+    $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $node) { Fail "chroma lint requires Node.js 20 or newer on PATH." }
+    $major = & $node.Source -p "Number(process.versions.node.split('.')[0])"
+    if ($LASTEXITCODE -ne 0 -or [int]$major -lt 20) { Fail "chroma lint requires Node.js 20 or newer." }
+
+    $bundle = Join-Path $ChromaBin "chroma-lint.mjs"
+    if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) {
+        Fail "Standalone linter missing at $bundle. Reinstall a CLI package that includes chroma-lint.mjs."
+    }
+    & $node.Source $bundle @Arguments
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 function Invoke-ChromaValidate {
     if (-not (Test-Path "chroma.json")) {
         Fail "chroma.json not found in the current directory."
@@ -963,6 +1000,7 @@ switch ($Command) {
     "preview" { Invoke-ChromaPreview -Arguments $Rest }
     "serve"   { Invoke-ChromaServe -Arguments $Rest }
     "build"   { Invoke-ChromaBuild -Arguments $Rest }
+    "lint"    { Invoke-ChromaLint -Arguments $Rest }
     "validate" { Invoke-ChromaValidate }
     "add"     { Invoke-ChromaAdd -Arguments $Rest }
     "fs"      { Invoke-ChromaFs -Arguments $Rest }

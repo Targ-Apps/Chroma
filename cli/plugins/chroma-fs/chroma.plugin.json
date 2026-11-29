@@ -1,11 +1,13 @@
 {
   "name": "chroma-fs",
   "package": "@chroma/fs",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "description": "Configuration-driven storage for Chroma apps (IndexedDB and filesystem backends).",
   "entry": "index.js",
   "loadAs": "fs",
-  "capabilities": ["storage"],
+  "capabilities": [
+    "storage"
+  ],
   "hooks": {
     "bootstrap": "bootstrapFs"
   }

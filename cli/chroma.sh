@@ -287,6 +287,10 @@ usage() {
     _help_kv 'Why' 'static: minify + inline WASM into chroma.js; dynamic: Chroma compiler bundle + minify + optional zip'
     _help_kv 'Needs' 'Only the chroma CLI: no Node, no npm, no node_modules'
 
+    _help_cmd 'lint --project [dir] [--json]'
+    _help_body 'Run the bundled project, plugin and .chr syntax rules.'
+    _help_kv 'Needs' 'Node.js 20 or newer; no npm or npx'
+
     _help_cmd 'validate [--strict] [--no-schema]'
     _help_body 'Validate chroma.json (and chroma-fs.json when present) before dev or build.'
     _help_kv 'When' 'Locally or in CI'
@@ -621,12 +625,37 @@ cmd_install() {
     fi
 
     info "Installing the dev-server binary (engine)..."
-    [ -f "$CLI_DIR/engine-server/engine" ] || die "Prebuilt binary not found at $CLI_DIR/engine-server/engine."
+    local engine_platform engine_arch engine_name engine_prebuilt
+    case "$(uname -s)" in
+        Linux) engine_platform=linux ;;
+        Darwin) engine_platform=macos ;;
+        *) die "Unsupported engine platform: $(uname -s). Supported platforms are Linux and macOS." ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) engine_arch=x64 ;;
+        aarch64|arm64) engine_arch=arm64 ;;
+        *) die "Unsupported engine architecture: $(uname -m) on $engine_platform." ;;
+    esac
+    engine_name="engine-$engine_platform-$engine_arch"
+    engine_prebuilt="$CLI_DIR/engine-server/$engine_name"
+    [ -f "$engine_prebuilt" ] || die "Prebuilt engine for $engine_platform/$engine_arch not found at $engine_prebuilt. This platform is not included in this CLI package."
     mkdir -p "$CHROMA_BIN"
-    cp "$CLI_DIR/engine-server/engine" "$CHROMA_ENGINE_BIN.new"
+    cp "$engine_prebuilt" "$CHROMA_ENGINE_BIN.new"
     chmod +x "$CHROMA_ENGINE_BIN.new"
     mv -f "$CHROMA_ENGINE_BIN.new" "$CHROMA_ENGINE_BIN"
     ok "engine binary ready at $CHROMA_ENGINE_BIN"
+
+    local linter_prebuilt="$CLI_DIR/bin/chroma-lint.mjs"
+    if [ ! -f "$linter_prebuilt" ] && [ "$monorepo_mode" = true ]; then
+        linter_prebuilt="$CLI_DIR/../../Chroma-Linter/dist/chroma-lint-standalone.mjs"
+    fi
+    if [ -f "$linter_prebuilt" ]; then
+        cp "$linter_prebuilt" "$CHROMA_BIN/chroma-lint.mjs"
+        chmod +x "$CHROMA_BIN/chroma-lint.mjs"
+        ok "Standalone linter ready at $CHROMA_BIN/chroma-lint.mjs"
+    else
+        warn "Standalone linter bundle not found; chroma lint will be unavailable until the CLI package includes it."
+    fi
 
     info "Copying templates..."
     rm -rf "$CHROMA_TEMPLATES"
@@ -1308,6 +1337,16 @@ EOF
     fi
 }
 
+cmd_lint() {
+    local node_bin bundle="$CHROMA_BIN/chroma-lint.mjs"
+    node_bin="$(command -v node || true)"
+    [ -n "$node_bin" ] || die "chroma lint requires Node.js 20 or newer on PATH."
+    "$node_bin" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' || \
+        die "chroma lint requires Node.js 20 or newer."
+    [ -f "$bundle" ] || die "Standalone linter missing at $bundle. Reinstall a CLI package that includes chroma-lint.mjs."
+    exec "$node_bin" "$bundle" "$@"
+}
+
 # ── dispatch ─────────────────────────────────────────────────────────────────
 _cmd="${1:-help}"
 case "$_cmd" in
@@ -1324,6 +1363,7 @@ case "$_cmd" in
     serve) shift; cmd_serve "$@" ;;
     build) shift; cmd_build "$@" ;;
     validate) shift; cmd_validate "$@" ;;
+    lint) shift; cmd_lint "$@" ;;
     add) shift; cmd_add "$@" ;;
     fs) shift; cmd_fs "$@" ;;
     help|--help|-h) usage ;;

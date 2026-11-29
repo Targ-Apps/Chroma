@@ -5,6 +5,7 @@
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
+use std::cell::RefCell;
 
 use crate::dom::{append_child_value, clear_children, document};
 use crate::signals::{self, BindingTarget};
@@ -38,6 +39,53 @@ fn prop_fn(props: &js_sys::Object, key: &str) -> Option<js_sys::Function> {
     js_sys::Reflect::get(props, &key.into())
         .ok()
         .and_then(|v| v.dyn_ref::<js_sys::Function>().cloned())
+}
+
+/// Formats an item for an opt-in debug diagnostic using JSON serialization.
+/// Circular or otherwise unserializable values are represented by a placeholder.
+fn debug_item_value(value: &JsValue) -> String {
+    js_sys::JSON::stringify(value)
+        .ok()
+        .and_then(|serialized| serialized.as_string())
+        .unwrap_or_else(|| "<unserializable>".into())
+}
+
+fn for_item_error_message(index: usize, item: &JsValue, debug: bool) -> String {
+    if debug {
+        format!(
+            "chroma: error rendering For item at index {index} (value: {})",
+            debug_item_value(item)
+        )
+    } else {
+        "chroma: error rendering a For item".to_string()
+    }
+}
+
+fn keyed_item_key(
+    key_prop: &JsValue,
+    item: &JsValue,
+    index: usize,
+) -> Result<JsValue, JsValue> {
+    if let Some(key_fn) = key_prop.dyn_ref::<js_sys::Function>() {
+        key_fn.call2(
+            &JsValue::NULL,
+            item,
+            &JsValue::from_f64(index as f64),
+        )
+    } else if let Some(field) = key_prop.as_string() {
+        js_sys::Reflect::get(item, &field.into())
+    } else {
+        Err(JsValue::from_str("For key must be a function or field name"))
+    }
+}
+
+struct KeyedItem {
+    key: Option<JsValue>,
+    wrapper: web_sys::Element,
+}
+
+fn same_key(left: &JsValue, right: &JsValue) -> bool {
+    js_sys::Object::is(left, right)
 }
 
 /// Conditional rendering: `e(Show, { when: getter, fallback: () => ... }, () => ...)`.
@@ -100,9 +148,10 @@ pub fn show(props: JsValue) -> Result<JsValue, JsValue> {
     Ok(root.into())
 }
 
-/// Reactive list: `e(For, { each: getter, children: (item) => node })`.
+/// Reactive list: `e(For, { each: getter, key?: field | (item) => key, children: (item) => node })`.
 ///
-/// Rebuilds the child nodes only when the array read by `each` changes.
+/// Without `key`, rebuilds children when the array read by `each` changes.
+/// With `key`, retains item wrappers and their DOM while items are reordered.
 #[wasm_bindgen(js_name = For)]
 pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
     let Some(props) = props.dyn_ref::<js_sys::Object>() else {
@@ -125,21 +174,124 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
     let doc = document()?;
     let container = doc.create_element("span")?;
     container.set_attribute("style", "display: contents")?;
+    let key_prop = js_sys::Reflect::get(props, &"key".into()).unwrap_or(JsValue::UNDEFINED);
+    let keyed = !key_prop.is_undefined();
+    let previous = RefCell::new(Vec::<KeyedItem>::new());
 
     let slot = container.clone();
     signals::create_binding(
         Closure::<dyn Fn() -> JsValue>::new(move || {
-            let items = each_fn
-                .call0(&JsValue::NULL)
-                .unwrap_or(JsValue::UNDEFINED);
+            let items = each_fn.call0(&JsValue::NULL).unwrap_or(JsValue::UNDEFINED);
             signals::untracked(|| {
-                clear_children(&slot);
                 if let Some(arr) = items.dyn_ref::<js_sys::Array>() {
-                    for item in arr.iter() {
-                        if let Ok(node) = render_fn.call1(&JsValue::NULL, &item) {
-                            append_child_value(&doc, &slot, &node).ok();
+                    if keyed {
+                        let old_items = std::mem::take(&mut *previous.borrow_mut());
+                        let mut used = vec![false; old_items.len()];
+                        let mut next_items = Vec::with_capacity(arr.length() as usize);
+
+                        for (index, item) in arr.iter().enumerate() {
+                            let key = match keyed_item_key(&key_prop, &item, index) {
+                                Ok(key) => Some(key),
+                                Err(err) => {
+                                    crate::trace::log_error_with("chroma: error resolving a For key:", &err);
+                                    None
+                                }
+                            };
+                            let old_index = key.as_ref().and_then(|key| {
+                                old_items.iter().enumerate().find_map(|(old_index, old)| {
+                                    (!used[old_index]
+                                        && old.key.as_ref().is_some_and(|old_key| same_key(old_key, key)))
+                                        .then_some(old_index)
+                                })
+                            });
+
+                            let wrapper = if let Some(old_index) = old_index {
+                                used[old_index] = true;
+                                old_items[old_index].wrapper.clone()
+                            } else {
+                                let wrapper = match doc.create_element("span") {
+                                    Ok(wrapper) => wrapper,
+                                    Err(err) => {
+                                        crate::trace::log_error_with("chroma: error creating a For item:", &err);
+                                        continue;
+                                    }
+                                };
+                                if let Err(err) = wrapper.set_attribute("style", "display: contents") {
+                                    crate::trace::log_error_with("chroma: error preparing a For item:", &err);
+                                    continue;
+                                }
+                                match render_fn.call1(&JsValue::NULL, &item) {
+                                    Ok(node) => {
+                                        if let Err(err) = append_child_value(&doc, &wrapper, &node) {
+                                            crate::trace::log_error_with("chroma: error appending a For item:", &err);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let debug = js_sys::Reflect::get(
+                                            &js_sys::global(),
+                                            &"__CHROMA_DEBUG__".into(),
+                                        )
+                                        .ok()
+                                        .and_then(|value| value.as_bool())
+                                        .unwrap_or(false);
+                                        let message = for_item_error_message(index, &item, debug);
+                                        crate::trace::log_error_with(&message, &err);
+                                    }
+                                }
+                                wrapper
+                            };
+                            next_items.push(KeyedItem { key, wrapper });
+                        }
+
+                        for (index, old) in old_items.iter().enumerate() {
+                            if !used[index] {
+                                slot.remove_child(&old.wrapper).ok();
+                            }
+                        }
+                        let mut anchor: Option<web_sys::Node> = None;
+                        for item in next_items.iter().rev() {
+                            let current: web_sys::Node = item.wrapper.clone().into();
+                            let already_before_anchor = match (&anchor, current.next_sibling()) {
+                                (Some(anchor), Some(next)) => next.is_same_node(Some(anchor)),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !already_before_anchor {
+                                if let Err(err) = slot.insert_before(&current, anchor.as_ref()) {
+                                    crate::trace::log_error_with("chroma: error ordering For items:", &err);
+                                }
+                            }
+                            anchor = Some(current);
+                        }
+                        *previous.borrow_mut() = next_items;
+                    } else {
+                        clear_children(&slot);
+                        for (index, item) in arr.iter().enumerate() {
+                            match render_fn.call1(&JsValue::NULL, &item) {
+                                Ok(node) => {
+                                    if let Err(err) = append_child_value(&doc, &slot, &node) {
+                                        crate::trace::log_error_with("chroma: error appending a For item:", &err);
+                                    }
+                                }
+                                Err(err) => {
+                                    let debug = js_sys::Reflect::get(
+                                        &js_sys::global(),
+                                        &"__CHROMA_DEBUG__".into(),
+                                    )
+                                    .ok()
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false);
+                                    let message = for_item_error_message(index, &item, debug);
+                                    crate::trace::log_error_with(&message, &err);
+                                }
+                            }
                         }
                     }
+                } else if keyed {
+                    clear_children(&slot);
+                    previous.borrow_mut().clear();
+                } else {
+                    clear_children(&slot);
                 }
             });
             JsValue::UNDEFINED
@@ -164,6 +316,47 @@ mod tests {
         Closure::<dyn Fn() -> JsValue>::new(move || read_signal(id))
             .into_js_value()
             .unchecked_into()
+    }
+
+    fn keyed_item(id: &str) -> JsValue {
+        let item = js_sys::Object::new();
+        js_sys::Reflect::set(&item, &"id".into(), &id.into()).unwrap();
+        item.into()
+    }
+
+    fn input_nodes(root: &web_sys::Element) -> Vec<web_sys::Element> {
+        let nodes = root.query_selector_all("input").unwrap();
+        (0..nodes.length())
+            .map(|index| nodes.item(index).unwrap().unchecked_into())
+            .collect()
+    }
+
+    fn keyed_for(items: crate::graph::SignalId, field_key: bool) -> web_sys::Element {
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        let key: JsValue = if field_key {
+            "id".into()
+        } else {
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|item| {
+                js_sys::Reflect::get(&item, &"id".into()).unwrap()
+            })
+            .into_js_value()
+        };
+        js_sys::Reflect::set(&props, &"key".into(), &key).unwrap();
+        let render: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|item| {
+                let input = document().unwrap().create_element("input").unwrap();
+                let id = js_sys::Reflect::get(&item, &"id".into())
+                    .unwrap()
+                    .as_string()
+                    .unwrap();
+                input.set_attribute("data-id", &id).unwrap();
+                input.into()
+            })
+            .into_js_value()
+            .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+        for_each(props.into()).unwrap().unchecked_into()
     }
 
     #[wasm_bindgen_test]
@@ -239,6 +432,63 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    fn for_each_reconciles_keyed_nodes_across_reorder_insert_and_delete() {
+        let items = create_signal(
+            js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into(),
+        );
+        let root = keyed_for(items, true);
+        let initial = input_nodes(&root);
+        initial[0].set_attribute("data-local-state", "preserved").unwrap();
+
+        write_signal(
+            items,
+            js_sys::Array::of2(&keyed_item("b"), &keyed_item("a")).into(),
+        );
+        let reordered = input_nodes(&root);
+        assert!(reordered[0].is_same_node(Some(&initial[1])));
+        assert!(reordered[1].is_same_node(Some(&initial[0])));
+        assert_eq!(reordered[1].get_attribute("data-local-state").as_deref(), Some("preserved"));
+
+        write_signal(
+            items,
+            js_sys::Array::of3(&keyed_item("c"), &keyed_item("b"), &keyed_item("a")).into(),
+        );
+        let inserted = input_nodes(&root);
+        assert_eq!(inserted.len(), 3);
+        assert!(inserted[1].is_same_node(Some(&initial[1])));
+        assert!(inserted[2].is_same_node(Some(&initial[0])));
+
+        write_signal(items, js_sys::Array::of1(&keyed_item("a")).into());
+        let deleted = input_nodes(&root);
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].is_same_node(Some(&initial[0])));
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_handles_duplicate_keys_without_reusing_one_node_twice() {
+        let items = create_signal(
+            js_sys::Array::of2(&keyed_item("same"), &keyed_item("same")).into(),
+        );
+        let root = keyed_for(items, false);
+        let initial = input_nodes(&root);
+        assert_eq!(initial.len(), 2);
+
+        write_signal(
+            items,
+            js_sys::Array::of3(
+                &keyed_item("same"),
+                &keyed_item("other"),
+                &keyed_item("same"),
+            )
+            .into(),
+        );
+        let updated = input_nodes(&root);
+        assert_eq!(updated.len(), 3);
+        assert!(updated[0].is_same_node(Some(&initial[0])));
+        assert!(updated[2].is_same_node(Some(&initial[1])));
+    }
+
+    #[wasm_bindgen_test]
     fn for_each_requires_an_each_getter_and_a_children_function() {
         let props = js_sys::Object::new();
         assert!(for_each(props.clone().into()).is_err());
@@ -250,6 +500,73 @@ mod tests {
         )
         .unwrap();
         assert!(for_each(props.into()).is_err()); // still missing `children`
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_logs_render_errors_and_keeps_rendering_later_items() {
+        assert_eq!(
+            for_item_error_message(0, &JsValue::from_str("bad"), true),
+            "chroma: error rendering For item at index 0 (value: \"bad\")"
+        );
+
+        let global = js_sys::global();
+        let debug_key = JsValue::from_str("__CHROMA_DEBUG__");
+        let had_debug = js_sys::Reflect::has(&global, &debug_key).unwrap();
+        let previous_debug = js_sys::Reflect::get(&global, &debug_key).unwrap();
+        let console = js_sys::Reflect::get(&global, &"console".into()).unwrap();
+        let original_error = js_sys::Reflect::get(&console, &"error".into()).unwrap();
+        let captured = std::rc::Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        let sink = captured.clone();
+        let observer = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |message: JsValue, error: JsValue| {
+            sink.borrow_mut().push((
+                message.as_string().unwrap_or_default(),
+                error.as_string().unwrap_or_default(),
+            ));
+        });
+        js_sys::Reflect::set(&console, &"error".into(), observer.as_ref()).unwrap();
+
+        let render_items = || {
+            let items = create_signal(js_sys::Array::of2(&"bad".into(), &"good".into()).into());
+            let props = js_sys::Object::new();
+            js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+            let render_item: js_sys::Function =
+                Closure::<dyn Fn(JsValue) -> Result<JsValue, JsValue>>::new(|item: JsValue| {
+                    if item.as_string().as_deref() == Some("bad") {
+                        Err(JsValue::from_str("render failed"))
+                    } else {
+                        Ok(document().unwrap().create_text_node("good").into())
+                    }
+                })
+                .into_js_value()
+                .unchecked_into();
+            js_sys::Reflect::set(&props, &"children".into(), &render_item).unwrap();
+            let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+            assert_eq!(root.text_content().as_deref(), Some("good"));
+        };
+
+        js_sys::Reflect::set(&global, &debug_key, &JsValue::FALSE).unwrap();
+        render_items();
+        js_sys::Reflect::set(&global, &debug_key, &JsValue::TRUE).unwrap();
+        render_items();
+
+        js_sys::Reflect::set(&console, &"error".into(), &original_error).unwrap();
+        if had_debug {
+            js_sys::Reflect::set(&global, &debug_key, &previous_debug).unwrap();
+        } else {
+            js_sys::Reflect::delete_property(&global, &debug_key).unwrap();
+        }
+        let messages = captured.borrow();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].0.contains("error rendering a For item"));
+        assert!(!messages[0].0.contains("index"));
+        assert!(!messages[0].0.contains("bad"));
+        assert!(
+            messages[1]
+                .0
+                .contains("For item at index 0 (value: \"bad\")")
+        );
+        assert_eq!(messages[0].1, "render failed");
+        assert_eq!(messages[1].1, "render failed");
     }
 
     #[test]
