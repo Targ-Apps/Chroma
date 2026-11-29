@@ -168,9 +168,11 @@ fn read_string_map(value: &JsValue) -> HashMap<String, String> {
 }
 
 /// `variants: { group: { option: "class" } }` → nested owned maps.
+type VariantGroups = Vec<(String, HashMap<String, String>)>;
+
 fn read_variants(
     config: &js_sys::Object,
-) -> Result<Vec<(String, HashMap<String, String>)>, JsValue> {
+) -> Result<VariantGroups, JsValue> {
     let raw = get(config, "variants");
     let mut out = Vec::new();
     let Some(groups) = raw.dyn_ref::<js_sys::Object>() else {

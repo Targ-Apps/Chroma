@@ -256,10 +256,10 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                                 (None, None) => true,
                                 _ => false,
                             };
-                            if !already_before_anchor {
-                                if let Err(err) = slot.insert_before(&current, anchor.as_ref()) {
-                                    crate::trace::log_error_with("chroma: error ordering For items:", &err);
-                                }
+                            if !already_before_anchor
+                                && let Err(err) = slot.insert_before(&current, anchor.as_ref())
+                            {
+                                crate::trace::log_error_with("chroma: error ordering For items:", &err);
                             }
                             anchor = Some(current);
                         }
