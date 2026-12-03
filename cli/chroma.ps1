@@ -410,6 +410,8 @@ function Install-Chroma {
         Copy-Item -Recurse -Force (Join-Path $RepoDir "src/*") (Join-Path $ChromaEngineSrc "src")
         Copy-Item -Force (Join-Path $RepoDir "Cargo.toml") (Join-Path $ChromaEngineSrc "Cargo.toml")
         Copy-Item -Force (Join-Path $RepoDir "build.sh") (Join-Path $ChromaEngineSrc "build.sh")
+        $nativeBuild = Join-Path $RepoDir "build.ps1"
+        if (Test-Path -LiteralPath $nativeBuild) { Copy-Item -LiteralPath $nativeBuild -Destination (Join-Path $ChromaEngineSrc "build.ps1") -Force }
         $lockPath = Join-Path $RepoDir "Cargo.lock"
         if (Test-Path $lockPath) { Copy-Item -Force $lockPath (Join-Path $ChromaEngineSrc "Cargo.lock") }
 

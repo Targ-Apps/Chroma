@@ -33,6 +33,14 @@ features = [
 wasm-bindgen-test = "0.3"
 wasm-bindgen-futures = "0.4"
 
+[features]
+perf-probe = []
+perf-active = []
+perf-route-stream = []
+perf-deps = []
+perf-dom = []
+perf-snapshot = []
+
 [profile.release]
 opt-level = "s"
 lto = true

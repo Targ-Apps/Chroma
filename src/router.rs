@@ -94,7 +94,7 @@ fn split_path_segments(path: &str) -> Vec<&str> {
 /// Matches `path` against a route `pattern` (`/apps/:id`, `/files/*rest`),
 /// returning the extracted params or `None` when it does not match. Any
 /// query string or hash on `path` is ignored.
-fn match_path(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
+fn match_path_base(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
     let segments = parse_pattern(pattern);
     let parts = split_path_segments(path);
 
@@ -122,6 +122,30 @@ fn match_path(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
     if i == parts.len() { Some(params) } else { None }
 }
 
+fn match_path_stream(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let mut parts = path.trim_matches('/').split('/').filter(|s| !s.is_empty());
+    let mut params = HashMap::new();
+    for segment in pattern.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+        if let Some(name) = segment.strip_prefix('*') {
+            let name = if name.is_empty() { "wildcard" } else { name };
+            params.insert(name.to_owned(), parts.collect::<Vec<_>>().join("/"));
+            return Some(params);
+        } else if let Some(name) = segment.strip_prefix(':') {
+            params.insert(name.to_owned(), parts.next()?.to_owned());
+        } else if parts.next() != Some(segment) {
+            return None;
+        }
+    }
+    if parts.next().is_none() { Some(params) } else { None }
+}
+
+fn match_path(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
+    #[cfg(feature = "perf-route-stream")]
+    { match_path_stream(pattern, path) }
+    #[cfg(not(feature = "perf-route-stream"))]
+    { match_path_base(pattern, path) }
+}
 /// Percent-decodes a `application/x-www-form-urlencoded` component. Works
 /// on raw bytes (never slices a `&str`) so malformed input cannot panic on
 /// a char-boundary.
@@ -732,5 +756,14 @@ mod wasm_tests {
 
         let params: js_sys::Object = get(&matched, "params").unchecked_into();
         assert_eq!(get(&params, "id").as_string(), Some("5".into()));
+    }
+
+    #[test]
+    fn stream_matcher_preserves_route_contract() {
+        let patterns = ["", "/", "//a///:id/", "/a/*rest", "/*", "/:x/:x", "/a/*rest/ignored", "/\u{e9}/:id", "/\u{1f4a1}", "/a/:", "/:x/*rest"];
+        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "//a///b/c/", "/a/b?q=1#h", "/\u{e9}/\u{1f4a1}", "/\u{1f4a1}", "/a/%20", "/a?b/c"];
+        for pattern in patterns { for path in paths {
+            assert_eq!(match_path_stream(pattern, path), match_path_base(pattern, path), "{pattern} {path}");
+        }}
     }
 }

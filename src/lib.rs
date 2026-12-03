@@ -203,3 +203,7 @@ mod tests {
         assert!(err.as_string().unwrap().contains("DOM node"));
     }
 }
+
+#[cfg(feature = "perf-probe")]
+#[wasm_bindgen(js_name = perfRuntimeCounts)]
+pub fn perf_counts() -> js_sys::Array { signals::perf_counts() }
