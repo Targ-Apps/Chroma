@@ -8,5 +8,5 @@ Plain ESM and CSS for the browser runtime (`index.js`, `tw.js`, `variants.js`, `
 - **Static CSS** (`tokens.css`, `base.css`, `prose.css`, `components.css`, `animate.css`) is plain CSS; `/* @when <regex> */` markers make a section conditional on a class being used, and only the `@keyframes` an `animation` references are included. The plugin embeds copies of these files: after changing them run `scripts/sync-chroma-plugins.sh` (it copies them to `Chroma-Compiler/crates/chroma-plugins/assets/style/`) and rebuild the CLI.
 - `utilities.css` is generated: after changing utilities, tokens or `variants.js` run `cargo run -p chroma-plugins --example style_explain -- starter <this folder>` in Chroma-Compiler.
 - Run `node test/selftest.mjs` (JS grammar and runtime class merge) and `cargo test -p chroma-plugins` (native generator) before sending a change.
-- Bump `version` in `package.json`, `chroma.plugin.json` and `index.js` (`VERSION`) together. See [Versioning](https://docs.targapps.xyz/docs/chroma/contributing/versioning).
+- Bump `version` in `package.json`, `chroma.plugin.json` and `index.js` (`VERSION`) together.
 - Utility names and the default palette follow the conventions of utility-first CSS (shadcn/ui token names, oklch palette); the generator is an independent implementation.

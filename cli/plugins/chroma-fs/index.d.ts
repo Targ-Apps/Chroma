@@ -121,7 +121,11 @@ declare class IndexedDbStorage implements Storage {
 }
 declare function createIndexedDbStorage(options: IndexedDbBackendOptions): Storage;
 
-declare function createPostMessageAdapter(): TauriFsAdapter;
+interface PostMessageAdapterOptions {
+    targetOrigin?: string;
+    timeoutMs?: number;
+}
+declare function createPostMessageAdapter(options?: PostMessageAdapterOptions): TauriFsAdapter;
 declare function isInIframe(): boolean;
 declare function hasTauriRuntime(): boolean;
 

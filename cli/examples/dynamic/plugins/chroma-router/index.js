@@ -11,6 +11,7 @@ export const CHROMA_METHODS = Object.freeze(["GET", "POST", "PUT", "DELETE", "CU
 
 const METHOD_SET = new Set(CHROMA_METHODS);
 const API_PREFIX = "/api";
+const FETCH_HIJACKS = new WeakMap();
 
 function chromaRouterDebug(...args) {
     if (globalThis.__CHROMA_DEBUG__) {
@@ -50,6 +51,8 @@ export class ChromaRouter {
         /** @type {Map<string, { path: string, regex: RegExp, paramNames: string[], handlers: Record<string, Function> }>} */
         this._byPath = new Map();
         this._hasApiRoutes = false;
+        /** @type {{ window: Window, originalFetch: typeof window.fetch, wrapper: typeof window.fetch, routers: Set<ChromaRouter> } | null} */
+        this._fetchState = null;
     }
 
     /**
@@ -64,6 +67,30 @@ export class ChromaRouter {
         return null;
     }
 
+    _routesOverlap(leftPath, rightPath) {
+        const left = leftPath.split("/");
+        const right = rightPath.split("/");
+        if (left.length !== right.length) return false;
+        return left.every((segment, index) => {
+            const other = right[index];
+            const leftParam = segment.startsWith(":") && segment.length > 1;
+            const rightParam = other.startsWith(":") && other.length > 1;
+            return leftParam || rightParam || segment === other;
+        });
+    }
+
+    _compareSpecificity(left, right) {
+        const leftSegments = left.path.split("/");
+        const rightSegments = right.path.split("/");
+        const length = Math.min(leftSegments.length, rightSegments.length);
+        for (let index = 0; index < length; index += 1) {
+            const leftStatic = !(leftSegments[index].startsWith(":") && leftSegments[index].length > 1);
+            const rightStatic = !(rightSegments[index].startsWith(":") && rightSegments[index].length > 1);
+            if (leftStatic !== rightStatic) return leftStatic ? -1 : 1;
+        }
+        return rightSegments.length - leftSegments.length;
+    }
+
     /**
      * @param {string} routePath e.g. "/api/users/:id"
      * @param {Record<string, Function>} handlers module with GET, POST, …
@@ -76,10 +103,13 @@ export class ChromaRouter {
         }
 
         const paramNames = [];
-        const regexString = routePath.replace(/:([^/]+)/g, (_, key) => {
-            paramNames.push(key);
-            return "([^/]+)";
-        });
+        const regexString = routePath.split("/").map((segment) => {
+            if (segment.startsWith(":") && segment.length > 1) {
+                paramNames.push(segment.slice(1));
+                return "([^/]+)";
+            }
+            return segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        }).join("/");
 
         const entry = {
             path: routePath,
@@ -89,6 +119,12 @@ export class ChromaRouter {
         };
         this._byPath.set(routePath, entry);
         this.routes.push(entry);
+        for (const route of this.routes.slice(0, -1)) {
+            if (this._routesOverlap(route.path, routePath)) {
+                console.warn(`[ChromaRouter] Overlapping routes: ${route.path} and ${routePath}; the more specific route wins.`);
+            }
+        }
+        this.routes.sort((left, right) => this._compareSpecificity(left, right));
         if (routePath === API_PREFIX || routePath.startsWith(`${API_PREFIX}/`)) {
             this._hasApiRoutes = true;
         }
@@ -168,54 +204,87 @@ export class ChromaRouter {
 
     /** Intercept local fetch calls matching registered routes. */
     hijackFetch() {
-        if (typeof window === "undefined" || this.routes.length === 0) return;
-        const originalFetch = window.fetch.bind(window);
-        const origin = window.location.origin;
+        const targetWindow = typeof window === "undefined" ? null : window;
+        if (!targetWindow || this.routes.length === 0 || typeof targetWindow.fetch !== "function") return;
 
-        window.fetch = async (input, init = {}) => {
+        const sharedState = FETCH_HIJACKS.get(targetWindow);
+        if (sharedState && targetWindow.fetch === sharedState.wrapper) {
+            if (this._fetchState && this._fetchState !== sharedState) {
+                this.dispose();
+            }
+            sharedState.routers.add(this);
+            this._fetchState = sharedState;
+            return;
+        }
+
+        this.dispose();
+        const state = {
+            window: targetWindow,
+            originalFetch: targetWindow.fetch,
+            wrapper: null,
+            routers: new Set([this]),
+        };
+        const origin = targetWindow.location.origin;
+        state.wrapper = async (input, init = {}) => {
             const url = typeof input === "string" ? input : input.url;
             const pathname = url.startsWith("http://") || url.startsWith("https://")
                 ? new URL(url).pathname
                 : new URL(url, origin).pathname;
-
-            if (this._hasApiRoutes && !pathname.startsWith(API_PREFIX)) {
-                return originalFetch(input, init);
-            }
-            if (!this._matchPathname(pathname)) {
-                return originalFetch(input, init);
-            }
-
             const method = (init.method || "GET").toUpperCase();
-            let body = null;
-            if (init.body) {
-                try {
-                    body = typeof init.body === "string" ? JSON.parse(init.body) : init.body;
-                } catch {
-                    body = init.body;
+
+            for (const router of [...state.routers].reverse()) {
+                if (router._hasApiRoutes && !pathname.startsWith(API_PREFIX)) continue;
+                if (!router._matchPathname(pathname) || !METHOD_SET.has(method)) continue;
+
+                let body = null;
+                if (init.body) {
+                    try {
+                        body = typeof init.body === "string" ? JSON.parse(init.body) : init.body;
+                    } catch {
+                        body = init.body;
+                    }
                 }
-            }
 
-            const headers = init.headers instanceof Headers
-                ? Object.fromEntries(init.headers.entries())
-                : init.headers ?? {};
+                const headers = init.headers instanceof Headers
+                    ? Object.fromEntries(init.headers.entries())
+                    : init.headers ?? {};
 
-            const customOp =
-                headers["X-Custom-Operation"] ??
-                headers["x-custom-operation"] ??
-                null;
+                const customOp =
+                    headers["X-Custom-Operation"] ??
+                    headers["x-custom-operation"] ??
+                    null;
 
-            if (METHOD_SET.has(method)) {
-                const result = await this.dispatch(method, url, body, customOp);
+                const result = await router.dispatch(method, url, body, customOp);
                 return new Response(JSON.stringify(result), {
                     status: result.status || 200,
                     headers: { "Content-Type": "application/json" },
                 });
             }
 
-            return originalFetch(input, init);
+            return state.originalFetch.call(targetWindow, input, init);
         };
 
+        FETCH_HIJACKS.set(targetWindow, state);
+        this._fetchState = state;
+        targetWindow.fetch = state.wrapper;
         chromaRouterDebug("[ChromaRouter] fetch hijack active for local API routes.");
+    }
+
+    /** Remove this router from fetch interception and restore the wrapped fetch when possible. */
+    dispose() {
+        const state = this._fetchState;
+        if (!state) return;
+
+        this._fetchState = null;
+        state.routers.delete(this);
+        if (state.routers.size > 0) return;
+
+        if (state.window.fetch === state.wrapper) {
+            state.window.fetch = state.originalFetch;
+        }
+        if (FETCH_HIJACKS.get(state.window) === state) {
+            FETCH_HIJACKS.delete(state.window);
+        }
     }
 }
 

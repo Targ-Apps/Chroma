@@ -31,32 +31,35 @@ const DEFAULT_GLOBAL_KEY = "__chromaT2t";
 /**
  * Run Node test suite via child_process (Node-only).
  * In browser contexts returns usage info without spawning.
- * @param {{ projectRoot?: string, command?: string, args?: string[] }} [options]
+ * @param {{ projectRoot?: string, command?: string | string[], args?: string[] }} [options]
  */
 export async function runNodeTests(options = {}) {
-    const command = options.command ?? "npm test";
-    const projectRoot = options.projectRoot ?? process.cwd?.();
-
     if (typeof process === "undefined" || !process.versions?.node) {
         return {
             ok: false,
             skipped: true,
-            reason: "runNodeTests requires Node.js — use npm test or node plugins/chroma-t2t/node/run-tests.mjs",
-            command,
-            projectRoot,
+            reason: "runNodeTests requires Node.js — use node plugins/chroma-t2t/node/run-tests.mjs",
+            command: options.command ?? "node --test",
+            projectRoot: options.projectRoot,
         };
     }
 
-    const { spawn } = await import("node:child_process");
-    const [bin, ...args] = command.split(/\s+/);
+    const commandParts = Array.isArray(options.command)
+        ? options.command
+        : (options.command ? options.command.split(/\s+/) : [process.execPath, "--test"]);
+    const [bin, ...args] = commandParts;
+    const command = commandParts.join(" ");
+    const projectRoot = options.projectRoot ?? process.cwd();
 
+    const { spawn } = await import("node:child_process");
     return new Promise((resolve) => {
         const child = spawn(bin, args, {
             cwd: projectRoot,
             stdio: "inherit",
-            shell: true,
+            shell: false,
         });
 
+        child.on("error", (error) => resolve({ ok: false, command, projectRoot, error: error.message }));
         child.on("exit", (code) => {
             if (code === 0) resolve({ ok: true, command, projectRoot });
             else resolve({ ok: false, command, projectRoot, exitCode: code ?? 1 });
@@ -70,7 +73,7 @@ export async function runNodeTests(options = {}) {
  */
 export function createTestApi(options = {}) {
     const nodeOpts = options.node ?? {};
-    const npmTestCommand = nodeOpts.command ?? "npm test";
+    const npmTestCommand = nodeOpts.command ?? (typeof process !== "undefined" ? [process.execPath, "--test"] : ["node", "--test"]);
     const npmTestScript =
         nodeOpts.script ?? "node plugins/chroma-t2t/node/run-tests.mjs";
 

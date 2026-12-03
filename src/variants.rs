@@ -98,7 +98,7 @@ pub fn cva(config: JsValue) -> Result<JsValue, JsValue> {
     let resolver = move |props: JsValue| -> JsValue {
         let mut selected = default_variants.clone();
         if let Some(props_obj) = props.dyn_ref::<js_sys::Object>() {
-            for group in variants.keys() {
+            for (group, _) in &variants {
                 let value = get(props_obj, group);
                 if let Some(option) = value.as_string() {
                     selected.insert(group.clone(), option);
@@ -109,8 +109,10 @@ pub fn cva(config: JsValue) -> Result<JsValue, JsValue> {
         }
 
         let mut classes = base.clone();
-        for (group, option) in selected.iter() {
-            if let Some(class) = variants.get(group).and_then(|options| options.get(option)) {
+        for (group, options) in &variants {
+            if let Some(option) = selected.get(group)
+                && let Some(class) = options.get(option)
+            {
                 classes.push(class.clone());
             }
         }
@@ -166,16 +168,20 @@ fn read_string_map(value: &JsValue) -> HashMap<String, String> {
 }
 
 /// `variants: { group: { option: "class" } }` → nested owned maps.
-fn read_variants(config: &js_sys::Object) -> Result<HashMap<String, HashMap<String, String>>, JsValue> {
+type VariantGroups = Vec<(String, HashMap<String, String>)>;
+
+fn read_variants(
+    config: &js_sys::Object,
+) -> Result<VariantGroups, JsValue> {
     let raw = get(config, "variants");
-    let mut out = HashMap::new();
+    let mut out = Vec::new();
     let Some(groups) = raw.dyn_ref::<js_sys::Object>() else {
         return Ok(out);
     };
     for entry in js_sys::Object::entries(groups).iter() {
         let pair: js_sys::Array = entry.unchecked_into();
         let group = pair.get(0).as_string().unwrap_or_default();
-        out.insert(group, read_string_map(&pair.get(1)));
+        out.push((group, read_string_map(&pair.get(1))));
     }
     Ok(out)
 }
@@ -305,6 +311,30 @@ mod tests {
         assert_eq!(
             call(&resolver, props.into()),
             "btn btn-primary btn-lg btn-primary-lg mt-4"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn cva_preserves_variant_declaration_order() {
+        let config = js_sys::Object::new();
+        js_sys::Reflect::set(&config, &"base".into(), &"btn".into()).unwrap();
+        let variants = js_sys::Object::new();
+        let variant = js_sys::Object::new();
+        js_sys::Reflect::set(&variant, &"primary".into(), &"btn-primary".into()).unwrap();
+        js_sys::Reflect::set(&variants, &"variant".into(), &variant).unwrap();
+        let size = js_sys::Object::new();
+        js_sys::Reflect::set(&size, &"sm".into(), &"btn-sm".into()).unwrap();
+        js_sys::Reflect::set(&variants, &"size".into(), &size).unwrap();
+        js_sys::Reflect::set(&config, &"variants".into(), &variants).unwrap();
+        let defaults = js_sys::Object::new();
+        js_sys::Reflect::set(&defaults, &"variant".into(), &"primary".into()).unwrap();
+        js_sys::Reflect::set(&defaults, &"size".into(), &"sm".into()).unwrap();
+        js_sys::Reflect::set(&config, &"defaultVariants".into(), &defaults).unwrap();
+
+        let resolver = cva(config.into()).unwrap();
+        assert_eq!(
+            call(&resolver, JsValue::UNDEFINED),
+            "btn btn-primary btn-sm"
         );
     }
 
