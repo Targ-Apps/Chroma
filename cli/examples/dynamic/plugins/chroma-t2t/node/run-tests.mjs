@@ -27,6 +27,48 @@ function findProjectRoot(start) {
     }
 }
 
+function splitCommand(command) {
+    const parts = [];
+    let part = "";
+    let quote = null;
+    let started = false;
+
+    for (let index = 0; index < command.length; index += 1) {
+        const character = command[index];
+        if (quote) {
+            if (character === quote) {
+                quote = null;
+            } else if (character === "\\" && index + 1 < command.length &&
+                (command[index + 1] === quote || command[index + 1] === "\\")) {
+                part += command[++index];
+            } else {
+                part += character;
+            }
+            started = true;
+        } else if (character === "'" || character === '"') {
+            quote = character;
+            started = true;
+        } else if (/\s/.test(character)) {
+            if (started) {
+                parts.push(part);
+                part = "";
+                started = false;
+            }
+        } else if (character === "\\" && index + 1 < command.length &&
+            (/\s/.test(command[index + 1]) || command[index + 1] === "'" || command[index + 1] === '"')) {
+            part += command[++index];
+            started = true;
+        } else {
+            part += character;
+            started = true;
+        }
+    }
+
+    if (quote) throw new Error("Unclosed quote in CHROMA_T2T_TEST_COMMAND");
+    if (started) parts.push(part);
+    return parts;
+}
+
 const discoveredRoot = process.env.CHROMA_T2T_PROJECT_ROOT ?? findProjectRoot(process.cwd());
 if (!discoveredRoot || !existsSync(join(discoveredRoot, "chroma.json"))) {
     console.error("[chroma-t2t] No se encontró chroma.json; define CHROMA_T2T_PROJECT_ROOT apuntando a una app Chroma.");
@@ -39,29 +81,6 @@ if (testDirs.length === 0) {
     console.error("[chroma-t2t] No se encontró test/ ni tests/ en la app.");
     process.exit(2);
 }
-function splitCommand(command) {
-    const parts = [];
-    let part = "";
-    let quote = null;
-    let started = false;
-
-    for (let index = 0; index < command.length; index += 1) {
-        const character = command[index];
-        if (quote) {
-            if (character === quote) quote = null;
-            else if (character === "\\" && index + 1 < command.length && (command[index + 1] === quote || command[index + 1] === "\\")) part += command[++index];
-            else part += character;
-            started = true;
-        } else if (character === "'" || character === '"') { quote = character; started = true; }
-        else if (/\s/.test(character)) { if (started) { parts.push(part); part = ""; started = false; } }
-        else if (character === "\\" && index + 1 < command.length && (/\s/.test(command[index + 1]) || command[index + 1] === "'" || command[index + 1] === '"')) { part += command[++index]; started = true; }
-        else { part += character; started = true; }
-    }
-    if (quote) throw new Error("Unclosed quote in CHROMA_T2T_TEST_COMMAND");
-    if (started) parts.push(part);
-    return parts;
-}
-
 let commandParts;
 try {
     commandParts = testCommand ? splitCommand(testCommand) : [process.execPath, "--test", "--test-concurrency=1"];

@@ -306,6 +306,14 @@ usage() {
     _help_kv 'When' 'Globals/CDN scripts — not for first-party plugins (use install + new)'
     _help_kv 'More' 'chroma add --help'
 
+    _help_cmd 'multiple <install|path|version|build|run> [options]'
+    _help_body 'Run apps built with Chroma-Multiple (Godot 4.6 + Rust): the CLI provides the executable.'
+    _help_kv 'install' 'Download the official Godot runtime once (SHA-512 verified) into ~/.local/share/chroma/multiple; --from adopts an existing binary'
+    _help_kv 'run' 'chroma multiple run <app-dir> builds the extension (cargo) and launches the app with the runtime'
+    _help_kv 'path' 'Print the runtime binary for scripts; build compiles only'
+    _help_kv 'Needs' 'Linux or macOS, curl, unzip and Rust (cargo); the library itself is a Cargo dependency, not part of this CLI'
+    _help_kv 'Example' 'chroma multiple install && chroma multiple run Chroma-Multiple/demo'
+
     _help_cmd 'help | --help | -h'
     _help_body 'Show this help (also when the command is omitted on error).'
 
@@ -663,9 +671,17 @@ cmd_install() {
     cp -R "$CLI_DIR/examples/." "$CHROMA_TEMPLATES/"
     ok "Templates ready at $CHROMA_TEMPLATES (static, dynamic, standard)"
 
+    # The CLI package ships its schemas; inside the monorepo the canonical catalog is the docs one, so a
+    # checkout installs that instead of leaving an older catalog behind (chroma validate would reject new keys).
+    local schemas_src=""
     if [ -d "$CLI_DIR/schemas" ]; then
+        schemas_src="$CLI_DIR/schemas"
+    elif [ "$monorepo_mode" = true ] && [ -d "$CLI_DIR/../../targ-apps-docs/public/schemas" ]; then
+        schemas_src="$CLI_DIR/../../targ-apps-docs/public/schemas"
+    fi
+    if [ -n "$schemas_src" ]; then
         mkdir -p "$CHROMA_HOME/schemas"
-        cp -R "$CLI_DIR/schemas/." "$CHROMA_HOME/schemas/"
+        cp -R "$schemas_src/." "$CHROMA_HOME/schemas/"
         ok "JSON Schemas installed at $CHROMA_HOME/schemas (for chroma validate)"
     fi
 
@@ -1347,6 +1363,197 @@ cmd_lint() {
     exec "$node_bin" "$bundle" "$@"
 }
 
+# ── multiple: runtime executable for Chroma-Multiple apps ────────────────────
+# Chroma-Multiple is a component library (Rust + godot-rust). The program that runs an app built with it is the
+# official, unmodified Godot binary, and the CLI is what provisions it: `chroma multiple install` downloads it once
+# (checksum verified), `chroma multiple run <app>` builds the app's extension and launches it, and
+# `chroma multiple path` prints the binary for scripts (Android export, tests).
+MULTIPLE_GODOT_VERSION="${CHROMA_MULTIPLE_GODOT_VERSION:-4.6-stable}"
+MULTIPLE_GODOT_BASE="${CHROMA_MULTIPLE_GODOT_BASE:-https://github.com/godotengine/godot/releases/download/${MULTIPLE_GODOT_VERSION}}"
+MULTIPLE_STAGE=""
+
+multiple_home() {
+    printf '%s' "${CHROMA_MULTIPLE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/chroma/multiple}"
+}
+
+# Prints "<release asset suffix>|<binary path inside the extracted asset>" for this machine.
+multiple_asset() {
+    local v="$MULTIPLE_GODOT_VERSION" os arch
+    os="$(uname -s)"; arch="$(uname -m)"
+    case "$os/$arch" in
+        Linux/x86_64) printf 'Godot_v%s_linux.x86_64.zip|Godot_v%s_linux.x86_64' "$v" "$v" ;;
+        Linux/aarch64|Linux/arm64) printf 'Godot_v%s_linux.arm64.zip|Godot_v%s_linux.arm64' "$v" "$v" ;;
+        Darwin/*) printf 'Godot_v%s_macos.universal.zip|Godot.app/Contents/MacOS/Godot' "$v" ;;
+        *) return 1 ;;
+    esac
+}
+
+multiple_bin() {
+    local asset inner
+    asset="$(multiple_asset)" || return 1
+    inner="${asset#*|}"
+    printf '%s/godot-%s/%s' "$(multiple_home)" "$MULTIPLE_GODOT_VERSION" "$inner"
+}
+
+multiple_check_version() {
+    local bin="$1" out
+    out="$("$bin" --version 2>/dev/null | head -1)" || return 1
+    case "$out" in "${MULTIPLE_GODOT_VERSION%%-*}".*) printf '%s' "$out" ;; *) return 1 ;; esac
+}
+
+cmd_multiple_install() {
+    local from="" force=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --from) [ $# -ge 2 ] || die "--from needs the path of a Godot ${MULTIPLE_GODOT_VERSION} binary"; from="$2"; shift 2 ;;
+            --force) force=true; shift ;;
+            *) die "Unknown option: $1 (try: chroma multiple help)" ;;
+        esac
+    done
+
+    local asset inner bin dest
+    asset="$(multiple_asset)" || die "chroma multiple supports Linux and macOS for now (this machine: $(uname -s)/$(uname -m))."
+    inner="${asset#*|}"; asset="${asset%%|*}"
+    bin="$(multiple_bin)"
+    dest="$(dirname "$bin")"; [ "${inner#*/}" = "$inner" ] || dest="$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION"
+
+    if [ -x "$bin" ] && [ "$force" = false ] && [ -z "$from" ]; then
+        ok "Runtime already installed: $bin ($(multiple_check_version "$bin" || echo '?'))"
+        return 0
+    fi
+
+    mkdir -p "$(multiple_home)"
+    local stage; stage="$(mktemp -d "$(multiple_home)/.install.XXXXXX")"
+    MULTIPLE_STAGE="$stage"
+    trap '[ -z "${MULTIPLE_STAGE:-}" ] || rm -rf "$MULTIPLE_STAGE"' EXIT
+
+    if [ -n "$from" ]; then
+        [ -f "$from" ] && [ -x "$from" ] || die "--from: $from is not an executable file"
+        multiple_check_version "$from" >/dev/null || die "--from: $from is not Godot ${MULTIPLE_GODOT_VERSION}"
+        rm -rf "$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION"
+        mkdir -p "$(dirname "$bin")"
+        cp "$from" "$bin"
+        chmod +x "$bin"
+    else
+        command -v curl >/dev/null 2>&1 || die "curl is required to download the runtime."
+        command -v unzip >/dev/null 2>&1 || die "unzip is required to extract the runtime."
+        info "Downloading Godot ${MULTIPLE_GODOT_VERSION} (official build, unmodified) ..."
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$stage/$asset" "$MULTIPLE_GODOT_BASE/$asset" || die "Download failed: $MULTIPLE_GODOT_BASE/$asset"
+        curl --proto '=https' --tlsv1.2 -fsSL -o "$stage/SHA512-SUMS.txt" "$MULTIPLE_GODOT_BASE/SHA512-SUMS.txt" || die "Could not download the checksum list."
+        local want got
+        want="$(awk -v f="$asset" '$2 == f || $2 == "*"f {print $1}' "$stage/SHA512-SUMS.txt" | head -1)"
+        [ -n "$want" ] || die "$asset is not listed in SHA512-SUMS.txt."
+        if command -v sha512sum >/dev/null 2>&1; then got="$(sha512sum "$stage/$asset" | awk '{print $1}')"; else got="$(shasum -a 512 "$stage/$asset" | awk '{print $1}')"; fi
+        [ "$got" = "$want" ] || die "Checksum mismatch for $asset (expected $want, got $got). Nothing was installed."
+        ok "SHA-512 verified"
+        rm -rf "$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION"
+        mkdir -p "$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION"
+        unzip -q -o "$stage/$asset" -d "$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION" || die "Could not extract $asset."
+        chmod +x "$bin"
+    fi
+
+    local ver
+    ver="$(multiple_check_version "$bin")" || { rm -rf "$(multiple_home)/godot-$MULTIPLE_GODOT_VERSION"; die "The installed runtime does not report Godot ${MULTIPLE_GODOT_VERSION}."; }
+    ok "Runtime ready: $bin ($ver)"
+}
+
+cmd_multiple_path() {
+    local bin; bin="$(multiple_bin)" || die "chroma multiple supports Linux and macOS for now."
+    [ -x "$bin" ] || die "The Chroma-Multiple runtime is not installed. Run: chroma multiple install"
+    printf '%s\n' "$bin"
+}
+
+cmd_multiple_version() {
+    local bin; bin="$(multiple_bin)" || die "chroma multiple supports Linux and macOS for now."
+    [ -x "$bin" ] || die "The Chroma-Multiple runtime is not installed. Run: chroma multiple install"
+    "$bin" --version
+}
+
+# Resolves an app directory: has Cargo.toml (the extension crate) and godot/project.godot (the Godot project).
+multiple_app_dir() {
+    local dir="${1:-.}"
+    [ -f "$dir/Cargo.toml" ] || die "$dir has no Cargo.toml (the app's extension crate)."
+    [ -f "$dir/godot/project.godot" ] || die "$dir has no godot/project.godot."
+    (cd "$dir" && pwd)
+}
+
+multiple_cargo_build() {
+    local dir="$1" release="$2"
+    command -v cargo >/dev/null 2>&1 || die "cargo is required to build the app's extension (install Rust: https://rustup.rs)."
+    local flags=(); [ "$release" = true ] && flags+=(--release)
+    info "Building the extension (cargo build ${flags[*]:-}) ..."
+    # shellcheck disable=SC2086
+    cargo build ${CARGO_FLAGS:-} "${flags[@]+"${flags[@]}"}" --manifest-path "$dir/Cargo.toml" || die "cargo build failed."
+}
+
+cmd_multiple_build() {
+    local release=false dir=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --release) release=true; shift ;;
+            -*) die "Unknown option: $1 (try: chroma multiple help)" ;;
+            *) dir="$1"; shift ;;
+        esac
+    done
+    multiple_cargo_build "$(multiple_app_dir "$dir")" "$release"
+}
+
+cmd_multiple_run() {
+    local dir="" scene="" no_build=false
+    local godot_args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-build) no_build=true; shift ;;
+            --scene) [ $# -ge 2 ] || die "--scene needs a value (for example res://catalog.tscn)"; scene="$2"; shift 2 ;;
+            --) shift; godot_args=("$@"); break ;;
+            -*) die "Unknown option: $1 (try: chroma multiple help)" ;;
+            *) dir="$1"; shift ;;
+        esac
+    done
+    local app bin
+    app="$(multiple_app_dir "$dir")"
+    bin="$(multiple_bin)" || die "chroma multiple supports Linux and macOS for now."
+    [ -x "$bin" ] || die "The Chroma-Multiple runtime is not installed. Run: chroma multiple install"
+    [ "$no_build" = true ] || multiple_cargo_build "$app" false
+    info "Launching $(basename "$app") ..."
+    local scene_arg=(); [ -z "$scene" ] || scene_arg=("$scene")
+    exec "$bin" --path "$app/godot" "${scene_arg[@]+"${scene_arg[@]}"}" "${godot_args[@]+"${godot_args[@]}"}"
+}
+
+cmd_multiple_help() {
+    cat <<'EOF'
+chroma multiple — run apps built with Chroma-Multiple (Godot 4.6 + Rust)
+
+  chroma multiple install [--from <godot-binary>] [--force]
+      Provision the runtime: the official Godot binary, downloaded once and verified against SHA512-SUMS.txt.
+      --from adopts a binary you already have (it must report the pinned version).
+  chroma multiple path          Print the runtime binary (for scripts and Android export).
+  chroma multiple version       Print the runtime version.
+  chroma multiple build [dir] [--release]
+      cargo build the app's extension (dir has Cargo.toml and godot/project.godot; default: .).
+  chroma multiple run [dir] [--scene res://x.tscn] [--no-build] [-- <godot args>]
+      Build the extension and launch the app. Environment variables reach the app (CATALOG_FORM=phone, ...).
+
+Environment: CHROMA_MULTIPLE_HOME (install dir, default ~/.local/share/chroma/multiple),
+CHROMA_MULTIPLE_GODOT_VERSION (default 4.6-stable), CARGO_FLAGS (for example --offline).
+EOF
+}
+
+cmd_multiple() {
+    LOG_CTX=Multiple
+    local sub="${1:-help}"
+    [ $# -eq 0 ] || shift
+    case "$sub" in
+        install) cmd_multiple_install "$@" ;;
+        path) cmd_multiple_path "$@" ;;
+        version) cmd_multiple_version "$@" ;;
+        build) cmd_multiple_build "$@" ;;
+        run) cmd_multiple_run "$@" ;;
+        help|--help|-h) cmd_multiple_help ;;
+        *) err "Unknown multiple command: $sub"; cmd_multiple_help; exit 1 ;;
+    esac
+}
+
 # ── dispatch ─────────────────────────────────────────────────────────────────
 _cmd="${1:-help}"
 case "$_cmd" in
@@ -1366,6 +1573,7 @@ case "$_cmd" in
     lint) shift; cmd_lint "$@" ;;
     add) shift; cmd_add "$@" ;;
     fs) shift; cmd_fs "$@" ;;
+    multiple) shift; cmd_multiple "$@" ;;
     help|--help|-h) usage ;;
     --version|-v) chroma_version ;;
     *) err "Unknown command: $_cmd"; echo; usage; exit 1 ;;

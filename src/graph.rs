@@ -154,7 +154,7 @@ mod tests {
                 graph.end_tracking();
             }
             assert_eq!(snapshot.into_iter().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
-            assert_eq!(graph.subscriber_snapshot(signal).into_iter().count(), 0);
+            assert!(graph.subscriber_snapshot(signal).into_iter().next().is_none());
         }
     }
 

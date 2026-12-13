@@ -25,7 +25,7 @@ Run the Node bridge tests with `node node/run-tests.mjs`.
 
 ## Documentation
 
-[Plugins](https://docs.targapps.xyz/docs/chroma/guides/plugins) ·
+[Plugins](https://docs.targapps.xyz/docs/chroma/guides/plugins) · [Chroma-t2t testing guide](https://docs.targapps.xyz/docs/chroma-t2t)
 
 ## Contributing
 

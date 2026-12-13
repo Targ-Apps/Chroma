@@ -11,7 +11,8 @@
     "./helpers": "./helpers.js"
   },
   "scripts": {
-    "test:node": "node node/run-tests.mjs"
+    "test:node": "node --test --test-concurrency=1",
+    "test:app": "node node/run-tests.mjs"
   },
   "sideEffects": false
 }

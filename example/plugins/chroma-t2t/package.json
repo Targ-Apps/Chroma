@@ -1,6 +1,6 @@
 {
   "name": "@chroma/t2t",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Chroma test-to-test plugin — Node test bridge, persist round-trip, snapshot smoke checks for chroma-fs apps.",
   "type": "module",
   "license": "GPL-3.0-or-later",
@@ -11,7 +11,8 @@
     "./helpers": "./helpers.js"
   },
   "scripts": {
-    "test:node": "node node/run-tests.mjs"
+    "test:node": "node --test --test-concurrency=1",
+    "test:app": "node node/run-tests.mjs"
   },
   "sideEffects": false
 }

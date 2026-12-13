@@ -27,18 +27,6 @@ function findProjectRoot(start) {
     }
 }
 
-const discoveredRoot = process.env.CHROMA_T2T_PROJECT_ROOT ?? findProjectRoot(process.cwd());
-if (!discoveredRoot || !existsSync(join(discoveredRoot, "chroma.json"))) {
-    console.error("[chroma-t2t] No se encontrÃ³ chroma.json; define CHROMA_T2T_PROJECT_ROOT apuntando a una app Chroma.");
-    process.exit(2);
-}
-const projectRoot = resolve(discoveredRoot);
-const testCommand = process.env.CHROMA_T2T_TEST_COMMAND;
-const testDirs = ["test", "tests"].filter((name) => existsSync(join(projectRoot, name)));
-if (testDirs.length === 0) {
-    console.error("[chroma-t2t] No se encontrÃ³ test/ ni tests/ en la app.");
-    process.exit(2);
-}
 function splitCommand(command) {
     const parts = [];
     let part = "";
@@ -81,6 +69,18 @@ function splitCommand(command) {
     return parts;
 }
 
+const discoveredRoot = process.env.CHROMA_T2T_PROJECT_ROOT ?? findProjectRoot(process.cwd());
+if (!discoveredRoot || !existsSync(join(discoveredRoot, "chroma.json"))) {
+    console.error("[chroma-t2t] No se encontró chroma.json; define CHROMA_T2T_PROJECT_ROOT apuntando a una app Chroma.");
+    process.exit(2);
+}
+const projectRoot = resolve(discoveredRoot);
+const testCommand = process.env.CHROMA_T2T_TEST_COMMAND;
+const testDirs = ["test", "tests"].filter((name) => existsSync(join(projectRoot, name)));
+if (testDirs.length === 0) {
+    console.error("[chroma-t2t] No se encontró test/ ni tests/ en la app.");
+    process.exit(2);
+}
 let commandParts;
 try {
     commandParts = testCommand ? splitCommand(testCommand) : [process.execPath, "--test", "--test-concurrency=1"];
@@ -89,7 +89,7 @@ try {
     process.exit(2);
 }
 if (commandParts.length === 0) {
-    console.error("[chroma-t2t] CHROMA_T2T_TEST_COMMAND no puede estar vacÃ­o.");
+    console.error("[chroma-t2t] CHROMA_T2T_TEST_COMMAND no puede estar vacío.");
     process.exit(2);
 }
 const [bin, ...args] = commandParts;

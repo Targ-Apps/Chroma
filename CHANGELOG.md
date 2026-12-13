@@ -2,6 +2,28 @@
 
 All notable changes to the Chroma engine and CLI are documented here.
 
+## 0.8.4
+
+- Tests: the `#[wasm_bindgen_test]` suite runs in headless Firefox (`wasm-pack test --headless --firefox`); `webdriver.json` now holds Firefox capabilities instead of Chrome ones. No engine change.
+
+## 0.8.3
+
+- Fix: `For` with `key` mounts new item wrappers when ordering, so the first keyed render (and any new last item) is no longer empty; it logged `chroma: error ordering For items: NotFoundError` before (CHR-16).
+
+## 0.8.2
+
+- Fix: the engine builds without Clippy warnings on current stable Rust for `wasm32-unknown-unknown` (`router.rs`, `graph.rs`), with and without the `perf-route-stream` and `perf-snapshot` features; no behavior change (CHR-21).
+
+## 0.8.1
+
+- Fix: the runtime builds without Clippy warnings (`components.rs`, `variants.rs`); no behavior change.
+- Fix: `chroma install` from a checkout installs the schema catalog of `targ-apps-docs/public/schemas` when the CLI folder has none, so `chroma validate` accepts newer manifest keys such as `lint`.
+
+## 0.8.0
+
+- New: `chroma lint --project [dir] [--json]` runs the bundled project, plugin and `.chr` syntax rules (the standalone `chroma-lint.mjs` installed next to the CLI). It needs Node.js 20 or newer, no npm or npx.
+- Plugins: `chroma-fs` 0.1.3 and `chroma-router` 0.2.0 ship with the CLI templates; `chroma-t2t` 0.1.1 splits its tests into `test:node` (the plugin's own) and `test:app` (an app's smoke run).
+
 ## 0.7.1
 
 - Fix: `cva` preserves the declaration order of variant groups, so generated class names match documented examples consistently.
@@ -19,7 +41,7 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## 0.6.0
 
-- New: `chroma preview --host <ip>` (and `engine preview --host <ip>`) binds another address, for example `0.0.0.0` to serve other machines from a server or a VM. The default stays `127.0.0.1`; a non-loopback address logs a warning because the server has no TLS and no authentication. NorOS uses it to run deployed Chroma apps.
+- New: `chroma preview --host <ip>` (and `engine preview --host <ip>`) binds another address, for example `0.0.0.0` to serve other machines from a server or a VM. The default stays `127.0.0.1`; a non-loopback address logs a warning because the server has no TLS and no authentication.
 
 - Fix: without `jq`, `chroma recreate`, `chroma new` and `chroma validate` read the `plugins` array of a multi-line `chroma.json` (they found nothing) and stopped with an error when a key such as `plugins` was absent (`set -e` + `pipefail`). The `json_array` and `json_field` helpers now join lines and treat a missing key as empty. This is what stopped `chroma recreate` inside slim Docker images, which have no `jq`.
 

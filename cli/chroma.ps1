@@ -1006,6 +1006,7 @@ switch ($Command) {
     "validate" { Invoke-ChromaValidate }
     "add"     { Invoke-ChromaAdd -Arguments $Rest }
     "fs"      { Invoke-ChromaFs -Arguments $Rest }
+    "multiple" { Err "chroma multiple (the Chroma-Multiple runtime) is available on Linux and macOS for now: use chroma.sh."; exit 1 }
     "help"    { Show-Usage }
     "--help"  { Show-Usage }
     "-h"      { Show-Usage }

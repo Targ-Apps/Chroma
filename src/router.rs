@@ -61,6 +61,7 @@ use crate::signals::{self, BindingTarget};
 
 // --- Route pattern matching (pure — no JsValue, testable with `cargo test`) --
 
+#[cfg(any(test, not(feature = "perf-route-stream")))]
 #[derive(Debug, PartialEq, Eq, Clone)]
 enum Segment {
     Static(String),
@@ -69,6 +70,7 @@ enum Segment {
     Wildcard(String),
 }
 
+#[cfg(any(test, not(feature = "perf-route-stream")))]
 fn parse_pattern(pattern: &str) -> Vec<Segment> {
     pattern
         .trim_matches('/')
@@ -86,11 +88,13 @@ fn parse_pattern(pattern: &str) -> Vec<Segment> {
         .collect()
 }
 
+#[cfg(any(test, not(feature = "perf-route-stream")))]
 fn split_path_segments(path: &str) -> Vec<&str> {
     let path = path.split(['?', '#']).next().unwrap_or("");
     path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect()
 }
 
+#[cfg(any(test, not(feature = "perf-route-stream")))]
 /// Matches `path` against a route `pattern` (`/apps/:id`, `/files/*rest`),
 /// returning the extracted params or `None` when it does not match. Any
 /// query string or hash on `path` is ignored.
@@ -122,6 +126,7 @@ fn match_path_base(pattern: &str, path: &str) -> Option<HashMap<String, String>>
     if i == parts.len() { Some(params) } else { None }
 }
 
+#[cfg(any(test, feature = "perf-route-stream"))]
 fn match_path_stream(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let mut parts = path.trim_matches('/').split('/').filter(|s| !s.is_empty());

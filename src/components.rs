@@ -251,11 +251,17 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                         let mut anchor: Option<web_sys::Node> = None;
                         for item in next_items.iter().rev() {
                             let current: web_sys::Node = item.wrapper.clone().into();
-                            let already_before_anchor = match (&anchor, current.next_sibling()) {
-                                (Some(anchor), Some(next)) => next.is_same_node(Some(anchor)),
-                                (None, None) => true,
-                                _ => false,
-                            };
+                            // A new wrapper has no parent and no next sibling either: it must
+                            // be inserted, not taken as the last child already in place.
+                            let in_slot = current
+                                .parent_node()
+                                .is_some_and(|parent| parent.is_same_node(Some(slot.as_ref())));
+                            let already_before_anchor = in_slot
+                                && match (&anchor, current.next_sibling()) {
+                                    (Some(anchor), Some(next)) => next.is_same_node(Some(anchor)),
+                                    (None, None) => true,
+                                    _ => false,
+                                };
                             if !already_before_anchor
                                 && let Err(err) = slot.insert_before(&current, anchor.as_ref())
                             {
@@ -462,6 +468,29 @@ mod tests {
         let deleted = input_nodes(&root);
         assert_eq!(deleted.len(), 1);
         assert!(deleted[0].is_same_node(Some(&initial[0])));
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_with_key_mounts_every_new_item_including_the_last() {
+        let items = create_signal(
+            js_sys::Array::of3(&keyed_item("a"), &keyed_item("b"), &keyed_item("c")).into(),
+        );
+        let root = keyed_for(items, true);
+        let ids: Vec<String> = input_nodes(&root)
+            .iter()
+            .map(|node| node.get_attribute("data-id").unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+
+        write_signal(
+            items,
+            js_sys::Array::of2(&keyed_item("x"), &keyed_item("y")).into(),
+        );
+        let ids: Vec<String> = input_nodes(&root)
+            .iter()
+            .map(|node| node.get_attribute("data-id").unwrap())
+            .collect();
+        assert_eq!(ids, ["x", "y"]);
     }
 
     #[wasm_bindgen_test]
