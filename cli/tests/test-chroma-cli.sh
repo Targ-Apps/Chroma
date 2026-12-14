@@ -156,18 +156,18 @@ if [[ -n "$firefox_path" ]]; then
         cd "$test_project"
         cp -R "$CHROMA_HOME/engine-src/pkg/." pkg/ 2>/dev/null || true
         bash "$CLI" test --list >"$tmp/test-list.log" 2>&1
-        grep -q 'math.test.js' "$tmp/test-list.log"
+        grep -q 'math.test.chr' "$tmp/test-list.log"
         bash "$CLI" test >"$tmp/test-pass.log" 2>&1
         grep -q 'passed' "$tmp/test-pass.log"
-        printf 'import { test, expect } from "@chroma/t2t/test";\ntest("broken on purpose", () => expect(1 + 1).toBe(3));\n' > src/broken.test.js
+        printf 'import { test, expect } from "@chroma/t2t/test";\ntest("broken on purpose", () => expect(1 + 1).toBe(3));\n' > src/broken.test.chr
         if bash "$CLI" test >"$tmp/test-fail.log" 2>&1; then
             cat "$tmp/test-fail.log" >&2
             printf 'Expected chroma test to fail on a broken test.\n' >&2
             exit 1
         fi
-        grep -q 'src/broken.test.js:2' "$tmp/test-fail.log"
+        grep -q 'src/broken.test.chr:2' "$tmp/test-fail.log"
         grep -q 'expected: 3' "$tmp/test-fail.log"
-        rm -f src/broken.test.js
+        rm -f src/broken.test.chr
     )
     printf 'PASS test runs the template tests, fails with the source location, lists files\n'
 else

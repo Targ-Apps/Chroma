@@ -23,6 +23,7 @@ cp -R "$CLI_DIR/legacy-libs" "$DEST/legacy-libs"
 cp -R "$CHROMA_DIR/pkg" "$DEST/engine-src/pkg"
 EXCLUDES=(--exclude pkg --exclude __visual__ --exclude .chroma --exclude test/ --exclude scripts/ --exclude CONTRIBUTING.md)
 for t in static dynamic standard; do rsync -a "${EXCLUDES[@]}" "$CLI_DIR/examples/$t/" "$DEST/templates/$t/"; done
+[ -d "$CHROMA_DIR/../targ-apps-docs/public/schemas" ] && cp -R "$CHROMA_DIR/../targ-apps-docs/public/schemas/." "$DEST/schemas/"
 for p in chroma-fs chroma-router chroma-style chroma-t2t; do rsync -a "${EXCLUDES[@]}" --exclude /chroma-fs.json --exclude /CHANGELOG.md "$CLI_DIR/plugins/$p/" "$DEST/plugins/$p/"; done
 [ -f "$CLI_DIR/examples/README.md" ] && cp "$CLI_DIR/examples/README.md" "$DEST/templates/README.md" || true
 echo "CHROMA_HOME ready at $DEST (engine $("$DEST/bin/engine" help >/dev/null 2>&1 && echo ok))"
