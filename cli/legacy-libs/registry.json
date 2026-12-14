@@ -16,15 +16,13 @@
         {
           "path": "vendor/chart.js/chart.umd.min.js",
           "role": "script",
-          "format": "umd"
+          "format": "umd",
+          "sha256": "d2af8974e95271638772e9e9524db5b9a6f58d6ec2d5d781400447b4a31c681e"
         }
       ],
       "cdn": {
         "primary": "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js",
-        "fallbacks": [
-          "https://unpkg.com/chart.js@4.4.1/dist/chart.umd.min.js",
-          "https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"
-        ]
+        "fallbacks": []
       },
       "chromaJson": {
         "global": "Chart",
@@ -53,7 +51,8 @@
         {
           "path": "vendor/dayjs/dayjs.min.js",
           "role": "script",
-          "format": "umd"
+          "format": "umd",
+          "sha256": "9cfdb93f38afcf2d076abecd66d32bfd3383cdf1967654ebc26a26605daf4173"
         }
       ],
       "cdn": {
@@ -87,7 +86,8 @@
         {
           "path": "vendor/lodash/lodash.min.js",
           "role": "script",
-          "format": "umd"
+          "format": "umd",
+          "sha256": "a9705dfc47c0763380d851ab1801be6f76019f6b67e40e9b873f8b4a0603f7a9"
         }
       ],
       "cdn": {
@@ -125,7 +125,8 @@
           "path": "vendor/echarts/echarts.min.js",
           "role": "script",
           "format": "umd",
-          "integrity": "sha256-tmslrrTfhOMxmdwhaUAU0zbSIsvZ3rDlp8FL1qoND9A="
+          "integrity": "sha256-tmslrrTfhOMxmdwhaUAU0zbSIsvZ3rDlp8FL1qoND9A=",
+          "sha256": "b66b25aeb4df84e33199dc21694014d336d222cbd9deb0e5a7c14bd6aa0d0fd0"
         }
       ],
       "cdn": {
@@ -161,7 +162,8 @@
         {
           "path": "vendor/animejs/anime.min.js",
           "role": "script",
-          "format": "umd"
+          "format": "umd",
+          "sha256": "b5ce1be3c3f530f192e0f2571d1942846096d66119cbada34bfdc912c4873f35"
         }
       ],
       "cdn": {
@@ -195,7 +197,8 @@
         {
           "path": "vendor/lucide/lucide.js",
           "role": "script",
-          "format": "umd"
+          "format": "umd",
+          "sha256": "bb82ef64e0574314ed6d925de6e6009691122ebb890fa651b77583f0e3d5354f"
         }
       ],
       "cdn": {
@@ -216,6 +219,55 @@
         }
       },
       "notes": "Finance pins unpkg as primary; jsDelivr is the ordered fallback."
+    },
+    {
+      "id": "gsap",
+      "name": "GSAP",
+      "version": "3.15.0",
+      "license": "GreenSock Standard License (no charge)",
+      "categories": [
+        "animation"
+      ],
+      "description": "Timeline animation engine with the ScrollTrigger plugin, as the globals gsap and ScrollTrigger.",
+      "files": [
+        {
+          "path": "vendor/gsap/gsap.min.js",
+          "role": "script",
+          "format": "umd",
+          "url": "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js",
+          "fallbacks": [
+            "https://unpkg.com/gsap@3.15.0/dist/gsap.min.js"
+          ],
+          "sha256": "92bb9a96476f983d212a2bc4f54c889039c1696dd4461d40a736860938570fbb"
+        },
+        {
+          "path": "vendor/gsap/ScrollTrigger.min.js",
+          "role": "script",
+          "format": "umd",
+          "url": "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/ScrollTrigger.min.js",
+          "fallbacks": [
+            "https://unpkg.com/gsap@3.15.0/dist/ScrollTrigger.min.js"
+          ],
+          "sha256": "b0b14d67b55b0c43c756ac0b106cfcb09d0879945f6ead64451065b0672916a2"
+        }
+      ],
+      "cdn": {
+        "primary": "https://cdn.jsdelivr.net/npm/gsap@3.15.0/dist/gsap.min.js",
+        "fallbacks": [
+          "https://unpkg.com/gsap@3.15.0/dist/gsap.min.js"
+        ]
+      },
+      "chromaJson": {
+        "global": "gsap",
+        "hooks": {
+          "load": "indexHtml:head",
+          "order": 30,
+          "staticBuild": "append-scripts"
+        },
+        "dynamic": {
+          "esbuildExternal": true
+        }
+      }
     }
   ]
 }

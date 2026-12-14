@@ -156,6 +156,8 @@ function Show-Usage {
     Write-HelpKv 'Why' 'Correct MIME types; same files a static host would serve'
     Write-HelpKv 'Alias' 'serve'
 
+    Write-HelpCmd 'test'
+    Write-HelpBody 'Run the project tests (*.test.js, *.test.mjs, *.test.chr) in headless Firefox; exit code 0 passed, 1 failed, 2 could not run.'
     Write-HelpCmd 'build'
     Write-HelpBody 'Compile and package into chroma.json outDir (default dist\; wiped each run).'
     Write-HelpKv 'When' 'Before deploy, preview, or Desktop zip import'
@@ -199,24 +201,6 @@ function Show-Usage {
     Write-HelpSection 'EXIT STATUS'
     Write-HelpBody '0 on success; 1 on usage errors (missing chroma.json, invalid template, etc.).'
     Write-Host ''
-}
-
-function Warn-LegacyJsInSrc {
-    if (-not (Test-Path "src")) { return }
-    Get-ChildItem -Path "src" -Filter "*.js" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-        Warn "Legacy .js under src/: $($_.FullName.Substring((Get-Location).Path.Length + 1)) — use .chr for Chroma app source (see docs/chroma/chr-format)"
-    }
-}
-
-function Set-JsonName {
-    param([string]$File, [string]$Name)
-    if (-not (Test-Path $File)) { return }
-    $content = Get-Content -Raw -Path $File
-    $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
-        param($m) $m.Groups[1].Value + '"' + $Name + '"'
-    }
-    $content = [regex]::Replace($content, '(?m)^( *"name": *)"[^"]*"', $evaluator)
-    Set-Content -Path $File -Value $content -NoNewline
 }
 
 function Resolve-ChromaFsSrc {
@@ -336,24 +320,6 @@ function Resolve-DesktopBin {
 
 # Global build plugins that ship inside the engine binary (chroma.json "plugins" may list them).
 $BuildPlugins = @("chroma-mdx", "chroma-blog", "chroma-seo", "chroma-icons", "chroma-style")
-
-function Vendor-Plugins {
-    param([string]$Project)
-    $manifestPath = Join-Path $Project "chroma.json"
-    if (-not (Test-Path $manifestPath)) { return }
-    $cfg = Get-Content -Raw $manifestPath | ConvertFrom-Json
-    if (-not $cfg.plugins) { return }
-    foreach ($plugin in $cfg.plugins) {
-        $src = Join-Path $ChromaPlugins $plugin
-        if (-not (Test-Path $src)) {
-            if ($BuildPlugins -contains $plugin) { continue }
-            Fail "Plugin '$plugin' not found at $src. Run 'chroma install'."
-        }
-        $destRoot = Join-Path $Project "plugins"
-        New-Item -ItemType Directory -Force -Path $destRoot | Out-Null
-        Copy-Item -Recurse -Force $src (Join-Path $destRoot $plugin)
-    }
-}
 
 # ── install ──────────────────────────────────────────────────────────────────
 function Install-Chroma {
@@ -516,50 +482,6 @@ function Add-ChromaToPath {
 }
 
 # ── new ──────────────────────────────────────────────────────────────────────
-function New-ChromaApp {
-    param([string[]]$Arguments)
-
-    $name = $null
-    $template = "static"
-    for ($i = 0; $i -lt $Arguments.Count; $i++) {
-        if ($Arguments[$i] -eq "--template") {
-            $template = $Arguments[$i + 1]
-            $i++
-        } elseif ($Arguments[$i] -match '^--template=(.*)$') {
-            $template = $Matches[1]
-        } elseif (-not $name) {
-            $name = $Arguments[$i]
-        }
-    }
-
-    if (-not $name) { Fail "Usage: chroma new <name> [--template static|dynamic|standard]" }
-    if ($template -ne "static" -and $template -ne "dynamic" -and $template -ne "standard") {
-        Fail "Invalid template: '$template' (use 'static', 'dynamic', or 'standard')"
-    }
-
-    $templateDir = Join-Path $ChromaTemplates $template
-    if (-not (Test-Path $templateDir)) {
-        Fail "Chroma environment not found at $ChromaHome. Run 'chroma install' first (from the repo)."
-    }
-    if (Test-Path $name) { Fail "'$name' already exists in the current directory." }
-    if (-not (Test-Path (Join-Path $ChromaEngineSrc "pkg"))) {
-        Fail "Compiled engine not found at $ChromaEngineSrc\pkg. Run 'chroma install' first."
-    }
-
-    Info "Creating app '$name' (template: $template)..."
-    New-Item -ItemType Directory -Force -Path $name | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $templateDir "*") $name
-
-    $pkgDest = Join-Path $name "pkg"
-    New-Item -ItemType Directory -Force -Path $pkgDest | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $ChromaEngineSrc "pkg/*") $pkgDest
-
-    Set-JsonName (Join-Path $name "chroma.json") $name
-    Vendor-Plugins -Project $name
-
-    Ok "App created at .\$name"
-    Write-Host "  cd $name; chroma dev"
-}
 
 # ── preview / serve (production-like static preview) ──────────────────────────
 # `chroma serve` is the older name of `chroma preview` and stays as an alias.
@@ -712,6 +634,20 @@ function Invoke-ChromaBuild {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+# The project commands live in the engine binary (the same code on Windows, Linux and macOS); this script only finds it.
+function Invoke-EngineProjectCommand {
+    param([string]$Command, [string[]]$Arguments)
+    if (-not (Test-Path $ChromaEngineBin)) {
+        Fail "engine binary not found at $ChromaEngineBin. Run 'chroma install'."
+    }
+    $env:CHROMA_HOME = $ChromaHome
+    & $ChromaEngineBin $Command @Arguments
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+function New-ChromaApp { param([string[]]$Arguments) Invoke-EngineProjectCommand "new" $Arguments }
+function Invoke-ChromaRecreate { param([string[]]$Arguments) Invoke-EngineProjectCommand "recreate" $Arguments }
+function Invoke-ChromaValidate { param([string[]]$Arguments) Invoke-EngineProjectCommand "validate" $Arguments }
+
 function Invoke-ChromaAdd {
     param([string[]]$Arguments)
     if (-not (Test-Path $ChromaEngineBin)) {
@@ -719,6 +655,16 @@ function Invoke-ChromaAdd {
     }
     $env:CHROMA_HOME = $ChromaHome
     & $ChromaEngineBin add @Arguments
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+function Invoke-ChromaTest {
+    param([string[]]$Arguments)
+    if (-not (Test-Path $ChromaEngineBin)) {
+        Fail "engine binary not found at $ChromaEngineBin. Run 'chroma install'."
+    }
+    $env:CHROMA_HOME = $ChromaHome
+    & $ChromaEngineBin test @Arguments
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -768,15 +714,7 @@ function Invoke-ChromaFsInit {
     }
 }
 
-function Resolve-SchemasDir {
-    foreach ($c in @($env:CHROMA_SCHEMAS, (Join-Path $ChromaHome "schemas"), (Join-Path $CliDir "schemas"))) {
-        if ($c -and (Test-Path (Join-Path $c "chroma/chroma.schema.json"))) { return $c }
-    }
-    return $null
-}
-
 # Chroma projects have no Node, no npm and no node_modules: flag leftovers of the old toolchain.
-function Warn-NodeLeftovers {
     if (Test-Path "node_modules") {
         Warn "node_modules/ found: Chroma projects have no node_modules. Delete it; import with relative paths or URLs."
     }
@@ -813,179 +751,10 @@ function Invoke-ChromaLint {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-function Invoke-ChromaValidate {
-    if (-not (Test-Path "chroma.json")) {
-        Fail "chroma.json not found in the current directory."
-    }
-    $cfg = Get-Content -Raw "chroma.json" | ConvertFrom-Json
-    if (-not $cfg.name) { Fail "chroma.json: missing required field 'name'" }
-    if ($cfg.mode -notin @("static", "dynamic")) {
-        Fail "chroma.json: mode must be 'static' or 'dynamic' (template 'standard' uses dynamic)."
-    }
-    $entry = if ($cfg.entry) { $cfg.entry } else { "index.html" }
-    if (-not (Test-Path $entry)) { Fail "chroma.json: entry file not found: $entry" }
-    $vendor = if ($cfg.engine -and $cfg.engine.vendorDir) { $cfg.engine.vendorDir } else { "pkg" }
-    if (-not (Test-Path (Join-Path $vendor "chroma.js"))) {
-        Fail "chroma.json: engine vendor dir missing pkg at $vendor/chroma.js"
-    }
-    if ($cfg.mode -eq "dynamic") {
-        if (-not $cfg.build -or -not $cfg.build.jsEntry) {
-            Fail "chroma.json: dynamic mode requires build.jsEntry"
-        }
-        if (-not (Test-Path $cfg.build.jsEntry)) {
-            Fail "chroma.json: build.jsEntry not found: $($cfg.build.jsEntry)"
-        }
-    }
-    Warn-LegacyJsInSrc
-    if ($cfg.plugins) {
-        foreach ($plugId in $cfg.plugins) {
-            $plugDir = Join-Path "plugins" $plugId
-            if (-not (Test-Path $plugDir)) {
-                # Global build plugins (chroma-mdx, chroma-blog, chroma-seo, chroma-icons, chroma-style) need no folder.
-                if ($BuildPlugins -contains $plugId) { continue }
-                Fail "chroma.json: plugin '$plugId' missing at $plugDir (global build plugins: $($BuildPlugins -join ', '))"
-            }
-        }
-    }
-    Warn-NodeLeftovers
-    $schemaDir = Resolve-SchemasDir
-    if ($schemaDir -and (Test-Path $ChromaEngineBin)) {
-        & $ChromaEngineBin validate-schema (Join-Path $schemaDir "chroma/chroma.schema.json") (Resolve-Path "chroma.json").Path
-        if ($LASTEXITCODE -ne 0) { Fail "chroma.json failed JSON Schema validation (see errors above)" }
-        Ok "chroma.json matches chroma.schema.json"
-    }
-    Ok "Validation passed (structure)"
-}
-
 # ── recreate ─────────────────────────────────────────────────────────────────
 # Restores the Chroma files a project is missing (pkg/, chroma.json, jsconfig.json, chroma-fs.json and the runtime
 # plugins listed in chroma.json) from the installed templates. It ONLY adds what is absent: it never overwrites an
 # existing file and never deletes anything, so project source is left exactly as it is.
-function Copy-MissingFile {
-    param([string]$Source, [string]$Dest, [string]$Root, [ref]$Counts, [bool]$DryRun)
-    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { return }
-    $shown = $Dest.Substring($Root.Length).TrimStart('\', '/').Replace('\', '/')
-    if (Test-Path -LiteralPath $Dest) { $Counts.Value.Skipped++; return }
-    $Counts.Value.Created++
-    if ($DryRun) { Write-Host "  would create $shown"; return }
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Dest) | Out-Null
-    Copy-Item -LiteralPath $Source -Destination $Dest
-    Write-Host "  + $shown"
-}
-
-function Copy-MissingTree {
-    param([string]$SourceDir, [string]$DestDir, [string]$Root, [ref]$Counts, [bool]$DryRun)
-    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) { return }
-    $base = (Resolve-Path -LiteralPath $SourceDir).Path
-    Get-ChildItem -LiteralPath $base -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
-        $rel = $_.FullName.Substring($base.Length).TrimStart('\', '/')
-        Copy-MissingFile -Source $_.FullName -Dest (Join-Path $DestDir $rel) -Root $Root -Counts $Counts -DryRun $DryRun
-    }
-}
-
-function Invoke-ChromaRecreate {
-    param([string[]]$Arguments)
-
-    $target = "."
-    $template = ""
-    $dryRun = $false
-    for ($i = 0; $i -lt $Arguments.Count; $i++) {
-        $a = $Arguments[$i]
-        if ($a -eq "--template") { $template = $Arguments[$i + 1]; $i++ }
-        elseif ($a -match '^--template=(.*)$') { $template = $Matches[1] }
-        elseif ($a -eq "--dry-run" -or $a -eq "-n") { $dryRun = $true }
-        elseif ($a.StartsWith("-")) { Fail "Unknown option: $a" }
-        else { $target = $a }
-    }
-
-    if (-not (Test-Path -LiteralPath $target -PathType Container)) {
-        Fail "Usage: chroma recreate [path] [--template static|dynamic|standard] [--dry-run] - '$target' is not a directory."
-    }
-    $root = (Resolve-Path -LiteralPath $target).Path.TrimEnd('\', '/')
-    if (-not (Test-Path $ChromaTemplates)) { Fail "Chroma environment not found at $ChromaHome. Run 'chroma install' first (from the repo)." }
-    $enginePkg = Join-Path $ChromaEngineSrc "pkg"
-    if (-not (Test-Path $enginePkg)) { Fail "Compiled engine not found at $enginePkg. Run 'chroma install' first." }
-
-    $manifestPath = Join-Path $root "chroma.json"
-    $hadManifest = Test-Path -LiteralPath $manifestPath
-    $cfg = $null
-    if ($hadManifest) { $cfg = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json }
-
-    # Template: --template wins, then the project's own "mode", then a guess from its sources.
-    if (-not $template -and $cfg -and $cfg.mode) { $template = [string]$cfg.mode }
-    if (-not $template) {
-        $srcDir = Join-Path $root "src"
-        $hasChr = (Test-Path $srcDir) -and (Get-ChildItem -LiteralPath $srcDir -Recurse -Filter *.chr -File -ErrorAction SilentlyContinue | Select-Object -First 1)
-        $template = if ($hasChr) { "dynamic" } else { "static" }
-    }
-    if ($template -ne "static" -and $template -ne "dynamic" -and $template -ne "standard") {
-        Fail "Invalid template: '$template' (use 'static', 'dynamic', or 'standard')"
-    }
-    $tdir = Join-Path $ChromaTemplates $template
-    if (-not (Test-Path $tdir)) { Fail "Template '$template' not found at $tdir. Run 'chroma install' first." }
-
-    if ($dryRun) { Info "Dry run: nothing is written. Checking $root (template: $template)..." }
-    else { Info "Restoring missing Chroma files in $root (template: $template). Existing files are never touched." }
-
-    $counts = [pscustomobject]@{ Created = 0; Skipped = 0 }
-
-    # 1. chroma.json (from the template, named after the folder).
-    if (-not $hadManifest) {
-        Copy-MissingFile -Source (Join-Path $tdir "chroma.json") -Dest $manifestPath -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-        if (-not $dryRun -and (Test-Path -LiteralPath $manifestPath)) { Set-JsonName $manifestPath (Split-Path -Leaf $root) }
-    }
-    $sourceManifest = if (Test-Path -LiteralPath $manifestPath) { $manifestPath } else { Join-Path $tdir "chroma.json" }
-    $srcCfg = Get-Content -Raw -LiteralPath $sourceManifest | ConvertFrom-Json
-
-    # 2. pkg/ (engine glue + WASM), at engine.vendorDir.
-    $vendor = "pkg"
-    if ($srcCfg.engine -and $srcCfg.engine.vendorDir) { $vendor = [string]$srcCfg.engine.vendorDir }
-    if ($vendor.StartsWith("/") -or $vendor.StartsWith("\") -or $vendor.Contains("..") -or [System.IO.Path]::IsPathRooted($vendor)) {
-        Fail "engine.vendorDir '$vendor' must be a relative path inside the project."
-    }
-    Copy-MissingTree -SourceDir $enginePkg -DestDir (Join-Path $root $vendor) -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-    $havePkg = Join-Path (Join-Path $root $vendor) "package.json"
-    $wantPkg = Join-Path $enginePkg "package.json"
-    if ((Test-Path -LiteralPath $havePkg) -and (Test-Path -LiteralPath $wantPkg)) {
-        $have = (Get-Content -Raw -LiteralPath $havePkg | ConvertFrom-Json).version
-        $want = (Get-Content -Raw -LiteralPath $wantPkg | ConvertFrom-Json).version
-        if ($have -and $want -and $have -ne $want) {
-            Warn "$vendor/ is engine $have; the installed engine is $want. recreate never replaces existing files: copy $enginePkg over it yourself if you want to update."
-        }
-    }
-
-    # 3. Editor config and the Chroma-Fs config, only when the project uses them.
-    Copy-MissingFile -Source (Join-Path $tdir "jsconfig.json") -Dest (Join-Path $root "jsconfig.json") -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-    $plugins = @()
-    if ($srcCfg.plugins) { $plugins = @($srcCfg.plugins) }
-    if ($plugins -contains "chroma-fs") {
-        Copy-MissingFile -Source (Join-Path $tdir "chroma-fs.json") -Dest (Join-Path $root "chroma-fs.json") -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-    }
-
-    # 4. Runtime plugins listed in chroma.json (build plugins live inside the engine and need no files).
-    $hasRuntime = $false
-    foreach ($plugin in $plugins) {
-        $src = Join-Path $ChromaPlugins $plugin
-        if (Test-Path $src) {
-            if ($BuildPlugins -notcontains $plugin) { $hasRuntime = $true }
-            Copy-MissingTree -SourceDir $src -DestDir (Join-Path (Join-Path $root "plugins") $plugin) -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-        } elseif ($BuildPlugins -notcontains $plugin) {
-            Warn "Plugin '$plugin' is listed in chroma.json but not installed at $src; skipped."
-        }
-    }
-    if ($hasRuntime) {
-        Copy-MissingFile -Source (Join-Path (Join-Path $tdir "plugins") "loader.js") -Dest (Join-Path (Join-Path $root "plugins") "loader.js") -Root $root -Counts ([ref]$counts) -DryRun $dryRun
-    }
-
-    if ($counts.Created -eq 0) {
-        Ok "Nothing to restore: all Chroma files are already there ($($counts.Skipped) checked, none changed)."
-    } elseif ($dryRun) {
-        Ok "Dry run: $($counts.Created) file(s) would be created, $($counts.Skipped) existing file(s) left alone."
-    } else {
-        Ok "Restored $($counts.Created) file(s); $($counts.Skipped) existing file(s) left untouched."
-        Write-Host "  cd $target; chroma validate"
-    }
-}
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
 switch ($Command) {
@@ -1003,8 +772,9 @@ switch ($Command) {
     "serve"   { Invoke-ChromaServe -Arguments $Rest }
     "build"   { Invoke-ChromaBuild -Arguments $Rest }
     "lint"    { Invoke-ChromaLint -Arguments $Rest }
-    "validate" { Invoke-ChromaValidate }
+    "validate" { Invoke-ChromaValidate -Arguments $Rest }
     "add"     { Invoke-ChromaAdd -Arguments $Rest }
+    "test"    { Invoke-ChromaTest -Arguments $Rest }
     "fs"      { Invoke-ChromaFs -Arguments $Rest }
     "multiple" { Err "chroma multiple (the Chroma-Multiple runtime) is available on Linux and macOS for now: use chroma.sh."; exit 1 }
     "help"    { Show-Usage }

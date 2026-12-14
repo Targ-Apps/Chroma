@@ -51,6 +51,12 @@ for tool in awk bash basename cat cp curl date dirname find grep head kill mkdir
     fi
     ln -s "$tool_path" "$tmp/bin/$tool"
 done
+# `chroma test` needs Firefox (and only Firefox). Expose it when it is installed; the section below is skipped when it is not.
+firefox_path="${CHROMA_FIREFOX:-$(type -P firefox || true)}"
+if [[ -n "$firefox_path" ]]; then
+    ln -s "$firefox_path" "$tmp/bin/firefox"
+    export CHROMA_FIREFOX="$tmp/bin/firefox"
+fi
 if [[ "${OSTYPE:-}" == msys* ]]; then
     # MSYS and Git for Windows executables need their runtime DLLs on PATH even
     # when the commands themselves are exposed through the isolated bin.
@@ -142,3 +148,28 @@ printf 'PASS preview serves the built app over HTTP\n'
 bash "$CLI" add --list >"$tmp/add-list.log" 2>&1
 grep -q '^dayjs[[:space:]]' "$tmp/add-list.log"
 printf 'PASS add --list prints the library catalog\n'
+
+# chroma test: the template's own tests pass; a failing test turns the exit code into 1 and says where; --list works without a browser.
+if [[ -n "$firefox_path" ]]; then
+    test_project="$tmp/projects/dynamic-app"
+    (
+        cd "$test_project"
+        cp -R "$CHROMA_HOME/engine-src/pkg/." pkg/ 2>/dev/null || true
+        bash "$CLI" test --list >"$tmp/test-list.log" 2>&1
+        grep -q 'math.test.js' "$tmp/test-list.log"
+        bash "$CLI" test >"$tmp/test-pass.log" 2>&1
+        grep -q 'passed' "$tmp/test-pass.log"
+        printf 'import { test, expect } from "@chroma/t2t/test";\ntest("broken on purpose", () => expect(1 + 1).toBe(3));\n' > src/broken.test.js
+        if bash "$CLI" test >"$tmp/test-fail.log" 2>&1; then
+            cat "$tmp/test-fail.log" >&2
+            printf 'Expected chroma test to fail on a broken test.\n' >&2
+            exit 1
+        fi
+        grep -q 'src/broken.test.js:2' "$tmp/test-fail.log"
+        grep -q 'expected: 3' "$tmp/test-fail.log"
+        rm -f src/broken.test.js
+    )
+    printf 'PASS test runs the template tests, fails with the source location, lists files\n'
+else
+    printf 'SKIP chroma test (Firefox not found; install it or set CHROMA_FIREFOX)\n'
+fi

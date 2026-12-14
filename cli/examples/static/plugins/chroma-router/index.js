@@ -13,6 +13,33 @@ const METHOD_SET = new Set(CHROMA_METHODS);
 const API_PREFIX = "/api";
 const FETCH_HIJACKS = new WeakMap();
 
+function warnNativeApi() {
+    console.warn("[ChromaRouter] A local /api request reached the network. " +
+        "@chroma/router only simulates API handlers in the browser. " +
+        "Register a handler and enable interception, or configure a server endpoint.");
+}
+
+function isLocalApi(url, origin) {
+    return url.origin === origin && (url.pathname === API_PREFIX || url.pathname.startsWith(API_PREFIX + "/"));
+}
+
+// Observe completed network requests without changing fetch before bootstrap.
+function observeNativeApi() {
+    if (typeof window === "undefined" || !window.PerformanceObserver?.supportedEntryTypes?.includes("resource")) {
+        return false;
+    }
+    const origin = window.location.origin;
+    const observer = new window.PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+            if (entry.initiatorType === "fetch" && isLocalApi(new URL(entry.name), origin)) warnNativeApi();
+        }
+    });
+    observer.observe({ entryTypes: ["resource"] });
+    return true;
+}
+
+const observingNativeApi = observeNativeApi();
+
 function chromaRouterDebug(...args) {
     if (globalThis.__CHROMA_DEBUG__) {
         console.log(...args);
@@ -24,13 +51,18 @@ function chromaRouterDebug(...args) {
  * @example filePathToRoute("users/[id]/GET.js") => "/api/users/:id"
  */
 export function filePathToRoute(relPath) {
-    const methodFile = relPath.split("/").pop() ?? "";
-    const method = methodFile.replace(/\.js$/, "");
-    if (!METHOD_SET.has(method)) return null;
+    const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    const withoutExtension = normalized.replace(/\.(?:js|chr)$/, "");
+    if (withoutExtension === normalized) return null;
 
-    let routeDir = relPath.slice(0, -(methodFile.length + 1));
-    routeDir = routeDir.replace(/\[([^\]]+)\]/g, ":$1");
-    return `/api${routeDir ? `/${routeDir}` : ""}`;
+    const segments = withoutExtension.split("/");
+    const leaf = segments.at(-1) ?? "";
+    if (METHOD_SET.has(leaf)) segments.pop();
+    else if (/^[A-Z]+$/.test(leaf)) return null;
+    const route = segments
+        .map((segment) => segment.replace(/^\[([^\]]+)\]$/, ":$1"))
+        .join("/");
+    return `/api${route ? `/${route}` : ""}`;
 }
 
 /**
@@ -260,6 +292,8 @@ export class ChromaRouter {
                     headers: { "Content-Type": "application/json" },
                 });
             }
+
+            if (!observingNativeApi && isLocalApi(new URL(url, origin), origin)) warnNativeApi();
 
             return state.originalFetch.call(targetWindow, input, init);
         };

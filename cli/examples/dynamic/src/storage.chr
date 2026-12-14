@@ -9,6 +9,11 @@ export function getFs() {
     return fsPromise;
 }
 
+/** Use another storage (tests pass an IndexedDB one: the configured filesystem backend only exists inside Chroma Desktop). */
+export function setFs(fs) {
+    fsPromise = Promise.resolve(fs);
+}
+
 export async function saveNote(filename, text) {
     const fs = await getFs();
     await fs.writeFile(`notes/${filename}`, text);

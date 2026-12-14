@@ -1,0 +1,13 @@
+import { render } from "../../pkg/chroma.js";
+import { test, expect, mount, click, waitFor } from "@chroma/t2t/test";
+import { Counter } from "./Counter.chr";
+
+test("Counter starts at 0 and counts clicks", async () => {
+    const view = mount((container) => render(Counter, container));
+    const button = view.$("button");
+    expect(button.textContent).toBe("Count: 0");
+    await click(button);
+    await waitFor(() => button.textContent === "Count: 1");
+    await click(button);
+    expect(button.textContent).toBe("Count: 2");
+});

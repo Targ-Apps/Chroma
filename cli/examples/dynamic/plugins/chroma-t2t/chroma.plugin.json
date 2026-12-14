@@ -1,11 +1,14 @@
 {
   "name": "chroma-t2t",
   "package": "@chroma/t2t",
-  "version": "0.1.1",
-  "description": "Test-to-test utilities for Chroma apps — Node test bridge, persist round-trip, snapshot smoke checks.",
+  "version": "0.2.0",
+  "description": "Testing for Chroma apps: the test API of \"chroma test\" (unit, component, browser, visual) plus persist round-trip and snapshot helpers.",
   "entry": "index.js",
   "loadAs": "t2t",
-  "capabilities": ["testing", "dev-tools"],
+  "capabilities": [
+    "testing",
+    "dev-tools"
+  ],
   "hooks": {
     "bootstrap": "bootstrapT2t"
   }

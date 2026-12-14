@@ -1,7 +1,7 @@
 {
   "name": "chroma-router",
   "package": "@chroma/router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "API router plugin for Chroma: HTTP-like route handlers that run in the browser, not Node.",
   "entry": "index.js",
   "loadAs": "router",

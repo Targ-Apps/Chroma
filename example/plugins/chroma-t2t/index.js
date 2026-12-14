@@ -1,8 +1,9 @@
 /**
  * @chroma/t2t — test-to-test utilities for Chroma apps.
  *
- * Canonical source: Chroma-t2t/ (see Chroma/docs/PLUGIN-STANDARD.md).
- * Provides Node test bridge, snapshot smoke checks, and persist round-trip helpers.
+ * Canonical source: Chroma-t2t/. Two parts:
+ *   - `@chroma/t2t/test` (test.js): the test API that `chroma test` runs in headless Firefox.
+ *   - this module: the in-app dev helpers (`bootstrapT2t`: persist round-trip and snapshot smoke checks on `globalThis`).
  */
 
 import {
@@ -25,58 +26,13 @@ const DEFAULT_GLOBAL_KEY = "__chromaT2t";
  * @property {string} [globalKey="__chromaT2t"]
  * @property {{ adapters: PersistAdapters, seed?: Record<string, unknown>, verify?: (snapshot: object) => void }} [persist]
  * @property {{ getSnapshot: () => object, collectionKeys: string[] }} [snapshot]
- * @property {{ projectRoot?: string, command?: string, script?: string }} [node]
  */
-
-/**
- * Run Node test suite via child_process (Node-only).
- * In browser contexts returns usage info without spawning.
- * @param {{ projectRoot?: string, command?: string | string[], args?: string[] }} [options]
- */
-export async function runNodeTests(options = {}) {
-    if (typeof process === "undefined" || !process.versions?.node) {
-        return {
-            ok: false,
-            skipped: true,
-            reason: "runNodeTests requires Node.js — use node plugins/chroma-t2t/node/run-tests.mjs",
-            command: options.command ?? "node --test",
-            projectRoot: options.projectRoot,
-        };
-    }
-
-    const commandParts = Array.isArray(options.command)
-        ? options.command
-        : (options.command ? options.command.split(/\s+/) : [process.execPath, "--test"]);
-    const [bin, ...args] = commandParts;
-    const command = commandParts.join(" ");
-    const projectRoot = options.projectRoot ?? process.cwd();
-
-    const { spawn } = await import("node:child_process");
-    return new Promise((resolve) => {
-        const child = spawn(bin, args, {
-            cwd: projectRoot,
-            stdio: "inherit",
-            shell: false,
-        });
-
-        child.on("error", (error) => resolve({ ok: false, command, projectRoot, error: error.message }));
-        child.on("exit", (code) => {
-            if (code === 0) resolve({ ok: true, command, projectRoot });
-            else resolve({ ok: false, command, projectRoot, exitCode: code ?? 1 });
-        });
-    });
-}
 
 /**
  * Build the t2t API from bootstrap options.
  * @param {BootstrapT2tOptions} [options]
  */
 export function createTestApi(options = {}) {
-    const nodeOpts = options.node ?? {};
-    const npmTestCommand = nodeOpts.command ?? (typeof process !== "undefined" ? [process.execPath, "--test"] : ["node", "--test"]);
-    const npmTestScript =
-        nodeOpts.script ?? "node plugins/chroma-t2t/node/run-tests.mjs";
-
     const assertPersist =
         options.persist?.adapters
             ? createPersistRoundTrip(options.persist.adapters, {
@@ -102,23 +58,13 @@ export function createTestApi(options = {}) {
               });
 
     async function runAll(runOptions = {}) {
-        const results = { smoke: null, persist: null, node: null };
+        const results = { smoke: null, persist: null };
 
         const smokeFn = runOptions.smokeSnapshot ?? smoke;
         const persistFn = runOptions.assertPersistRoundTrip ?? assertPersist;
 
         results.smoke = smokeFn();
         results.persist = await persistFn();
-
-        if (runOptions.includeNodeTests) {
-            results.node = await runNodeTests({
-                projectRoot: nodeOpts.projectRoot,
-                command: npmTestCommand,
-            });
-            if (!results.node.ok && !results.node.skipped) {
-                throw new Error(`Node tests failed (exit ${results.node.exitCode}).`);
-            }
-        }
 
         if (results.smoke?.skipped === true && results.persist?.skipped === true) {
             throw new Error(
@@ -132,15 +78,8 @@ export function createTestApi(options = {}) {
     return {
         smokeSnapshot: smoke,
         assertPersistRoundTrip: assertPersist,
-        runNodeTests: (overrides = {}) =>
-            runNodeTests({
-                projectRoot: nodeOpts.projectRoot,
-                command: npmTestCommand,
-                ...overrides,
-            }),
         runAll,
-        npmTestCommand,
-        npmTestScript,
+        command: "chroma test",
     };
 }
 
@@ -158,7 +97,7 @@ export async function bootstrapT2t(options = {}) {
 
     if (typeof console !== "undefined") {
         console.info(
-            `[chroma-t2t] Ready — globalThis.${globalKey}.runAll() or ${api.npmTestCommand}`,
+            `[chroma-t2t] Ready — globalThis.${globalKey}.runAll() in the console, or "${api.command}" from the terminal`,
         );
     }
 

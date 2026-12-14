@@ -1,6 +1,6 @@
 {
   "name": "@chroma/router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "API router plugin for Chroma: HTTP-like GET/POST/PUT/DELETE/CUSTOM handlers that answer local fetch calls in the browser.",
   "type": "module",
   "license": "GPL-3.0-or-later",
@@ -9,8 +9,7 @@
   "exports": {
     ".": "./index.js"
   },
-  "sideEffects": false,
-  "scripts": {
-    "test": "node --test --test-concurrency=1"
-  }
+  "sideEffects": [
+    "./index.js"
+  ]
 }

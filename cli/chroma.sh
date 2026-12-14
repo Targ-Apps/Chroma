@@ -301,6 +301,14 @@ usage() {
     _help_body 'Create chroma-fs.json (indexeddb for static, filesystem for dynamic).'
     _help_kv 'When' 'Adding Chroma-Fs storage to an app that lacks chroma-fs.json'
 
+    _help_cmd 'test [paths...] [-t <regex>] [--watch] [--json <file>] [--junit <file>] [--update-visual]'
+    _help_body 'Run the project tests (*.test.js, *.test.mjs, *.test.chr) in headless Firefox: unit, component, browser, persistence and visual.'
+    _help_kv 'When' 'Before a commit, in CI, or with --watch while you write code'
+    _help_kv 'Why' 'One command and one API (@chroma/t2t/test) for every kind of test; no Node, no npm, no setup'
+    _help_kv 'Needs' 'Firefox (never Chromium); --browser <path> or CHROMA_FIREFOX if it is not on PATH'
+    _help_kv 'Exit' '0 all passed, 1 a test failed, 2 the run could not happen'
+    _help_kv 'Example' 'chroma test src/ -t "adds items" --junit report.xml'
+
     _help_cmd 'add <lib-id> [--list] [--force] [--dry-run] [--registry <path>]'
     _help_body 'Vendor a legacy UMD/CDN library from the registry into the current app.'
     _help_kv 'When' 'Globals/CDN scripts — not for first-party plugins (use install + new)'
@@ -379,14 +387,6 @@ json_array() {
     fi
     # Without jq: join lines first so a multi-line array is found; an absent key is not an error (set -e + pipefail).
     { tr '\n\r\t' '   ' < "$file" 2>/dev/null | grep -oE '"'"$key"'" *: *\[[^]]*\]' | grep -oE '"[^"]*"' | tail -n +2 | tr -d '"'; } || true
-}
-
-warn_legacy_js_in_src() {
-    [ -d src ] || return 0
-    local f
-    while IFS= read -r -d '' f; do
-        warn "Legacy .js under src/: $f — use .chr for Chroma app source (see docs/chroma/chr-format)"
-    done < <(find src -name '*.js' -type f -print0 2>/dev/null)
 }
 
 resolve_chroma_fs_src() {
@@ -530,33 +530,6 @@ resolve_desktop_bin() {
     return 1
 }
 
-# Global build plugins that ship inside the engine binary (chroma.json "plugins" may list them).
-readonly BUILD_PLUGINS=(chroma-mdx chroma-blog chroma-seo chroma-icons chroma-style)
-
-is_build_plugin() {
-    local p
-    for p in "${BUILD_PLUGINS[@]}"; do
-        [ "$p" = "$1" ] && return 0
-    done
-    return 1
-}
-
-vendor_plugins() {
-    local project="$1"
-    local plugins plugin
-    plugins="$(json_array "$project/chroma.json" plugins)"
-    [ -n "$plugins" ] || return 0
-
-    for plugin in $plugins; do
-        if [ ! -d "$CHROMA_PLUGINS/$plugin" ]; then
-            # Global build plugins (chroma-mdx, chroma-blog, ...) live inside the engine: nothing to copy.
-            is_build_plugin "$plugin" && continue
-            die "Plugin '$plugin' not found at $CHROMA_PLUGINS/$plugin. Run 'chroma install'."
-        fi
-        mkdir -p "$project/plugins"
-        cp -R "$CHROMA_PLUGINS/$plugin" "$project/plugins/$plugin"
-    done
-}
 
 # ── install ──────────────────────────────────────────────────────────────────
 cmd_install() {
@@ -744,47 +717,6 @@ add_to_path() {
     warn "Added $CHROMA_BIN to PATH in $profile — open a new terminal or run: source $profile"
 }
 
-# ── new ──────────────────────────────────────────────────────────────────────
-cmd_new() {
-    LOG_CTX=New
-    local name="" template="static"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --template) template="$2"; shift 2 ;;
-            --template=*) template="${1#*=}"; shift ;;
-            -*) die "Unknown option: $1" ;;
-            *) name="$1"; shift ;;
-        esac
-    done
-
-    [ -n "$name" ] || die "Usage: chroma new <name> [--template static|dynamic|standard]"
-    [ "$template" = "static" ] || [ "$template" = "dynamic" ] || [ "$template" = "standard" ] || die "Invalid template: '$template' (use 'static', 'dynamic', or 'standard')"
-    [ -d "$CHROMA_TEMPLATES/$template" ] || die "Chroma environment not found at $CHROMA_HOME. Run 'chroma install' first (from the repo)."
-    [ -e "$name" ] && die "'$name' already exists in the current directory."
-
-    [ -d "$CHROMA_ENGINE_SRC/pkg" ] || die "Compiled engine not found at $CHROMA_ENGINE_SRC/pkg. Run 'chroma install' first."
-
-    info "Creating app '$name' (template: $template)..."
-    mkdir -p "$name"
-    cp -R "$CHROMA_TEMPLATES/$template/." "$name/"
-
-    mkdir -p "$name/pkg"
-    cp -R "$CHROMA_ENGINE_SRC/pkg/." "$name/pkg/"
-
-    replace_json_name "$name/chroma.json" "$name"
-    vendor_plugins "$name"
-
-    ok "App created at ./$name"
-    echo "  cd $name && chroma validate && chroma dev"
-}
-
-replace_json_name() {
-    local file="$1" name="$2"
-    [ -f "$file" ] || return 0
-    local tmp; tmp="$(mktemp)"
-    sed -E 's/^( *"name": *)"[^"]*"/\1"'"$name"'"/' "$file" > "$tmp" && mv "$tmp" "$file"
-}
-
 # ── recreate ─────────────────────────────────────────────────────────────────
 # Restores the Chroma files a project is missing (pkg/, chroma.json, jsconfig.json, chroma-fs.json and the runtime
 # plugins listed in chroma.json) from the installed templates. It ONLY adds what is absent: it never overwrites an
@@ -793,154 +725,6 @@ RECREATE_CREATED=0
 RECREATE_SKIPPED=0
 RECREATE_DRY=false
 RECREATE_ROOT=""
-
-# recreate_copy_missing <src_dir> <dest_dir>  — copy every file of src_dir that does not exist yet in dest_dir.
-recreate_copy_missing() {
-    local src="$1" dest="$2" f rel shown
-    [ -d "$src" ] || return 0
-    while IFS= read -r -d '' f; do
-        rel="${f#"$src"/}"
-        shown="${dest#"$RECREATE_ROOT"/}"
-        [ "$dest" = "$RECREATE_ROOT" ] && shown=""
-        shown="${shown:+$shown/}$rel"
-        if [ -e "$dest/$rel" ] || [ -L "$dest/$rel" ]; then
-            RECREATE_SKIPPED=$((RECREATE_SKIPPED + 1))
-            continue
-        fi
-        RECREATE_CREATED=$((RECREATE_CREATED + 1))
-        if [ "$RECREATE_DRY" = true ]; then
-            echo "  would create $shown"
-            continue
-        fi
-        mkdir -p "$(dirname "$dest/$rel")"
-        cp -p "$f" "$dest/$rel"
-        echo "  + $shown"
-    done < <(find "$src" -type f -print0 | sort -z)
-}
-
-# recreate_copy_file <src_file> <dest_file> — same, for a single file.
-recreate_copy_file() {
-    local src="$1" dest="$2" shown
-    [ -f "$src" ] || return 0
-    shown="${dest#"$RECREATE_ROOT"/}"
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-        RECREATE_SKIPPED=$((RECREATE_SKIPPED + 1))
-        return 0
-    fi
-    RECREATE_CREATED=$((RECREATE_CREATED + 1))
-    if [ "$RECREATE_DRY" = true ]; then
-        echo "  would create $shown"
-        return 0
-    fi
-    mkdir -p "$(dirname "$dest")"
-    cp -p "$src" "$dest"
-    echo "  + $shown"
-}
-
-# Which template a project without chroma.json looks like: dynamic when it has .chr sources, otherwise static.
-recreate_guess_template() {
-    local root="$1"
-    if [ -d "$root/src" ] && [ -n "$(find "$root/src" -name '*.chr' -type f -print -quit 2>/dev/null)" ]; then
-        echo dynamic
-    else
-        echo static
-    fi
-}
-
-cmd_recreate() {
-    LOG_CTX=Recreate
-    local target="." template="" arg
-    RECREATE_CREATED=0; RECREATE_SKIPPED=0; RECREATE_DRY=false
-    while [ $# -gt 0 ]; do
-        arg="$1"
-        case "$arg" in
-            --template) template="${2:-}"; shift 2 ;;
-            --template=*) template="${arg#*=}"; shift ;;
-            --dry-run|-n) RECREATE_DRY=true; shift ;;
-            -*) die "Unknown option: $arg" ;;
-            *) target="$arg"; shift ;;
-        esac
-    done
-
-    [ -d "$target" ] || die "Usage: chroma recreate [path] [--template static|dynamic|standard] [--dry-run] — '$target' is not a directory."
-    RECREATE_ROOT="$(cd "$target" && pwd)"
-    [ -d "$CHROMA_TEMPLATES" ] || die "Chroma environment not found at $CHROMA_HOME. Run 'chroma install' first (from the repo)."
-    [ -d "$CHROMA_ENGINE_SRC/pkg" ] || die "Compiled engine not found at $CHROMA_ENGINE_SRC/pkg. Run 'chroma install' first."
-
-    local manifest="$RECREATE_ROOT/chroma.json" had_manifest=true
-    [ -f "$manifest" ] || had_manifest=false
-
-    # Template: --template wins, then the project's own "mode", then a guess from its sources.
-    if [ -z "$template" ]; then
-        if [ "$had_manifest" = true ]; then template="$(json_field "$manifest" mode)"; fi
-        [ -n "$template" ] || template="$(recreate_guess_template "$RECREATE_ROOT")"
-    fi
-    case "$template" in static|dynamic|standard) ;; *) die "Invalid template: '$template' (use 'static', 'dynamic', or 'standard')" ;; esac
-    local tdir="$CHROMA_TEMPLATES/$template"
-    [ -d "$tdir" ] || die "Template '$template' not found at $tdir. Run 'chroma install' first."
-
-    if [ "$RECREATE_DRY" = true ]; then
-        info "Dry run: nothing is written. Checking $RECREATE_ROOT (template: $template)..."
-    else
-        info "Restoring missing Chroma files in $RECREATE_ROOT (template: $template). Existing files are never touched."
-    fi
-
-    # 1. chroma.json (from the template, named after the folder).
-    if [ "$had_manifest" = false ]; then
-        recreate_copy_file "$tdir/chroma.json" "$manifest"
-        if [ "$RECREATE_DRY" = false ] && [ -f "$manifest" ]; then
-            replace_json_name "$manifest" "$(basename "$RECREATE_ROOT")"
-        fi
-    fi
-    # The manifest that decides vendorDir and plugins: the project's, or the template's when it has none (dry run).
-    local source_manifest="$manifest"
-    [ -f "$source_manifest" ] || source_manifest="$tdir/chroma.json"
-
-    # 2. pkg/ (engine glue + WASM), at engine.vendorDir.
-    local vendor
-    vendor="$(json_field "$source_manifest" vendorDir)"; vendor="${vendor:-pkg}"
-    case "$vendor" in /*|*..*) die "engine.vendorDir '$vendor' must be a relative path inside the project." ;; esac
-    recreate_copy_missing "$CHROMA_ENGINE_SRC/pkg" "$RECREATE_ROOT/$vendor"
-    if [ -f "$RECREATE_ROOT/$vendor/package.json" ] && [ -f "$CHROMA_ENGINE_SRC/pkg/package.json" ]; then
-        local have want
-        have="$(json_field "$RECREATE_ROOT/$vendor/package.json" version)"
-        want="$(json_field "$CHROMA_ENGINE_SRC/pkg/package.json" version)"
-        if [ -n "$have" ] && [ -n "$want" ] && [ "$have" != "$want" ]; then
-            warn "$vendor/ is engine $have; the installed engine is $want. recreate never replaces existing files: copy $CHROMA_ENGINE_SRC/pkg over it yourself if you want to update."
-        fi
-    fi
-
-    # 3. Editor config and the Chroma-Fs config, only when the project uses them.
-    recreate_copy_file "$tdir/jsconfig.json" "$RECREATE_ROOT/jsconfig.json"
-    local plugins plugin has_runtime=false
-    plugins="$(json_array "$source_manifest" plugins)"
-    for plugin in $plugins; do
-        [ "$plugin" = "chroma-fs" ] && recreate_copy_file "$tdir/chroma-fs.json" "$RECREATE_ROOT/chroma-fs.json"
-    done
-
-    # 4. Runtime plugins listed in chroma.json (build plugins live inside the engine and need no files).
-    for plugin in $plugins; do
-        if [ -d "$CHROMA_PLUGINS/$plugin" ]; then
-            # plugins/loader.js only matters for plugins loaded at runtime; chroma-style & co. are imported directly.
-            is_build_plugin "$plugin" || has_runtime=true
-            recreate_copy_missing "$CHROMA_PLUGINS/$plugin" "$RECREATE_ROOT/plugins/$plugin"
-        elif ! is_build_plugin "$plugin"; then
-            warn "Plugin '$plugin' is listed in chroma.json but not installed at $CHROMA_PLUGINS/$plugin; skipped."
-        fi
-    done
-    if [ "$has_runtime" = true ]; then
-        recreate_copy_file "$tdir/plugins/loader.js" "$RECREATE_ROOT/plugins/loader.js"
-    fi
-
-    if [ "$RECREATE_CREATED" -eq 0 ]; then
-        ok "Nothing to restore: all Chroma files are already there ($RECREATE_SKIPPED checked, none changed)."
-    elif [ "$RECREATE_DRY" = true ]; then
-        ok "Dry run: $RECREATE_CREATED file(s) would be created, $RECREATE_SKIPPED existing file(s) left alone."
-    else
-        ok "Restored $RECREATE_CREATED file(s); $RECREATE_SKIPPED existing file(s) left untouched."
-        echo "  cd $target && chroma validate"
-    fi
-}
 
 chroma_dev_reload_enabled() {
     local hr
@@ -1103,6 +887,25 @@ cmd_add() {
     CHROMA_HOME="$CHROMA_HOME" exec "$CHROMA_ENGINE_BIN" add "$@"
 }
 
+cmd_test() {
+    LOG_CTX=Test
+    [ -x "$CHROMA_ENGINE_BIN" ] || die "engine binary not found at $CHROMA_ENGINE_BIN. Run 'chroma install'."
+    CHROMA_HOME="$CHROMA_HOME" exec "$CHROMA_ENGINE_BIN" test "$@"
+}
+
+# ── project commands: new, recreate, validate ────────────────────────────────
+# They live in the engine binary (the same code on Linux, macOS and Windows, no jq/curl/unzip/sed/find needed); this script only
+# finds the engine and passes the arguments through.
+engine_project_command() {
+    local command="$1"
+    shift
+    [ -x "$CHROMA_ENGINE_BIN" ] || die "engine binary not found at $CHROMA_ENGINE_BIN. Run 'chroma install'."
+    CHROMA_HOME="$CHROMA_HOME" exec "$CHROMA_ENGINE_BIN" "$command" "$@"
+}
+cmd_new() { LOG_CTX=New; engine_project_command new "$@"; }
+cmd_recreate() { LOG_CTX=Recreate; engine_project_command recreate "$@"; }
+cmd_validate() { LOG_CTX=Validate; engine_project_command validate "$@"; }
+
 # ── fs init / link ───────────────────────────────────────────────────────────
 cmd_fs() {
     LOG_CTX=Fs
@@ -1146,211 +949,6 @@ EOF
     fi
 
     ok "Created chroma-fs.json (backend: $([ "$mode" = "dynamic" ] && echo filesystem || echo indexeddb))"
-}
-
-# ── validate ─────────────────────────────────────────────────────────────────
-resolve_schemas_dir() {
-    if [ -n "${CHROMA_SCHEMAS:-}" ] && [ -f "${CHROMA_SCHEMAS}/chroma/chroma.schema.json" ]; then
-        (cd "${CHROMA_SCHEMAS}" && pwd)
-        return 0
-    fi
-    if [ -f "$CHROMA_HOME/schemas/chroma/chroma.schema.json" ]; then
-        (cd "$CHROMA_HOME/schemas" && pwd)
-        return 0
-    fi
-    if [ -f "$CLI_DIR/schemas/chroma/chroma.schema.json" ]; then
-        (cd "$CLI_DIR/schemas" && pwd)
-        return 0
-    fi
-    local mono="$REPO_DIR/../targ-apps-docs/public/schemas"
-    if [ -f "$mono/chroma/chroma.schema.json" ]; then
-        (cd "$mono" && pwd)
-        return 0
-    fi
-    local dir="$PWD"
-    while [ "$dir" != "/" ]; do
-        if [ -f "$dir/targ-apps-docs/public/schemas/chroma/chroma.schema.json" ]; then
-            (cd "$dir/targ-apps-docs/public/schemas" && pwd)
-            return 0
-        fi
-        dir="$(dirname "$dir")"
-    done
-    return 1
-}
-
-validate_manifest_structural() {
-    local file="${1:-chroma.json}"
-    local mode name entry vendor js fail=0
-    mode="$(json_field "$file" mode)"
-    name="$(json_field "$file" name)"
-
-    [ -n "$name" ] || die "$file: missing required field \"name\""
-    if [ "$mode" != "static" ] && [ "$mode" != "dynamic" ]; then
-        die "$file: \"mode\" must be \"static\" or \"dynamic\" (got: ${mode:-<empty>}). Templates named standard use mode \"dynamic\"."
-    fi
-
-    entry="$(json_field "$file" entry)"; entry="${entry:-index.html}"
-    if [ ! -f "$entry" ]; then err "$file: entry file not found: $entry"; fail=1; fi
-
-    vendor="$(json_field "$file" vendorDir)"; vendor="${vendor:-pkg}"
-    if [ ! -f "$vendor/chroma.js" ] && [ ! -f "$vendor/chroma.d.ts" ]; then
-        err "$file: engine vendor dir missing WASM pkg at $vendor/ (expected chroma.js). Run chroma install or copy pkg/."
-        fail=1
-    fi
-
-    if [ "$mode" = "dynamic" ]; then
-        js="$(json_field "$file" jsEntry)"
-        if [ -z "$js" ]; then
-            die "$file: dynamic mode requires build.jsEntry (e.g. \"src/main.chr\")"
-        fi
-        if [ ! -f "$js" ]; then err "$file: build.jsEntry not found: $js"; fail=1; fi
-    fi
-
-    warn_legacy_js_in_src
-
-    if [ "$mode" = "static" ]; then
-        local scripts_found=0
-        while read -r s; do
-            [ -z "$s" ] && continue
-            scripts_found=1
-            if [ ! -f "$s" ]; then err "$file: build.scripts entry not found: $s"; fail=1; fi
-        done <<< "$(json_array "$file" scripts)"
-        if [ "$scripts_found" -eq 0 ]; then
-            warn "$file: static mode has no build.scripts — ensure index scripts are listed for chroma build"
-        fi
-    fi
-
-    while read -r pid; do
-        [ -z "$pid" ] && continue
-        if [ ! -d "plugins/$pid" ]; then
-            # Global build plugins (chroma-mdx, chroma-blog, chroma-seo, chroma-icons, chroma-style) need no folder.
-            is_build_plugin "$pid" && continue
-            err "$file: plugin \"$pid\" missing at plugins/$pid/ (global build plugins: ${BUILD_PLUGINS[*]})"
-            fail=1
-            continue
-        fi
-        if [ ! -f "plugins/$pid/chroma.plugin.json" ]; then
-            warn "$file: plugins/$pid/ has no chroma.plugin.json"
-        fi
-    done <<< "$(json_array "$file" plugins)"
-
-    return "$fail"
-}
-
-validate_json_schema_file() {
-    local schema_rel="$1" data_file="$2"
-    local schemas_root="$3"
-    local schema_path="$schemas_root/$schema_rel"
-    schema_path="$(cd "$(dirname "$schema_path")" && pwd)/$(basename "$schema_path")"
-    data_file="$(cd "$(dirname "$data_file")" && pwd)/$(basename "$data_file")"
-    [ -f "$schema_path" ] || die "Schema not found: $schema_path"
-    [ -f "$data_file" ] || die "Data file not found: $data_file"
-    [ -x "$CHROMA_ENGINE_BIN" ] || die "engine binary not found at $CHROMA_ENGINE_BIN. Run 'chroma install'."
-    "$CHROMA_ENGINE_BIN" validate-schema "$schema_path" "$data_file"
-}
-
-# Chroma projects have no Node, no npm and no node_modules: flag leftovers of the old toolchain.
-# Prints one warning per finding and returns the number of findings.
-warn_node_leftovers() {
-    local n=0
-    if [ -d node_modules ]; then
-        warn "node_modules/ found: Chroma projects have no node_modules. Delete it; import with relative paths or URLs (see docs/chroma/reference/chr-format)."
-        n=$((n + 1))
-    fi
-    if [ -f package.json ]; then
-        local flat; flat="$(tr -d '\n\r' < package.json 2>/dev/null)"
-        if printf '%s' "$flat" | grep -Eq '"(dependencies|devDependencies|optionalDependencies|peerDependencies)"[[:space:]]*:[[:space:]]*\{[[:space:]]*"'; then
-            warn "package.json declares dependencies: Chroma has no npm. Delete package.json (chroma dev|preview|build need nothing else)."
-            n=$((n + 1))
-        elif printf '%s' "$flat" | grep -Eq '"scripts"[[:space:]]*:[[:space:]]*\{[^}]*(npm |npx |node |esbuild|vite|webpack|rollup|tsc)'; then
-            warn "package.json scripts call npm/node tools: use chroma dev, chroma preview and chroma build instead."
-            n=$((n + 1))
-        fi
-    fi
-    if [ -d scripts ]; then
-        local f hits=""
-        while IFS= read -r -d '' f; do
-            if grep -Eqi 'esbuild|rollup|webpack|terser|minif|bundl|require\(|node:|npm |npx ' "$f" 2>/dev/null; then
-                hits="$hits $f"
-            fi
-        done < <(find scripts -maxdepth 2 -type f \( -name '*.mjs' -o -name '*.js' -o -name '*.cjs' -o -name '*.ts' -o -name '*.sh' \) -print0 2>/dev/null)
-        if [ -n "$hits" ]; then
-            warn "scripts/ holds build scripts that Chroma no longer runs:$hits — chroma build compiles, bundles and minifies by itself; remove or move them out of the project."
-            n=$((n + 1))
-        fi
-    fi
-    return $n
-}
-
-cmd_validate() {
-    LOG_CTX=Validate
-    local strict=false schema_off=false
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --strict) strict=true; shift ;;
-            --no-schema) schema_off=true; shift ;;
-            -h|--help)
-                cat <<'EOF'
-Usage: chroma validate [--strict] [--no-schema]
-
-  --strict     Treat warnings (missing plugin manifest, empty static scripts, node_modules/npm leftovers) as errors
-  --no-schema  Skip JSON Schema validation; only run structural checks
-EOF
-                return 0
-                ;;
-            *) die "Unknown option: $1 (try: chroma validate --help)" ;;
-        esac
-    done
-
-    [ -f "chroma.json" ] || die "chroma.json not found in the current directory."
-
-    local schemas_dir="" schema_ok=0
-    if [ "$schema_off" = false ]; then
-        if schemas_dir="$(resolve_schemas_dir)"; then
-            info "JSON Schema catalog: $schemas_dir"
-            if validate_json_schema_file "chroma/chroma.schema.json" "chroma.json" "$schemas_dir"; then
-                ok "chroma.json matches chroma.schema.json"
-                schema_ok=1
-            else
-                err "chroma.json failed JSON Schema validation (see errors above)"
-                exit 1
-            fi
-        else
-            warn "JSON Schema catalog not found — running structural checks only. Set CHROMA_SCHEMAS or run 'chroma install' (installs the schemas)."
-        fi
-    fi
-
-    local had_err=0
-    validate_manifest_structural chroma.json || had_err=1
-    local leftovers=0
-    warn_node_leftovers || leftovers=$?
-    if [ "$leftovers" -gt 0 ] && [ "$strict" = true ]; then
-        err "--strict: $leftovers leftover(s) of the Node/npm toolchain found"
-        had_err=1
-    fi
-
-    if [ -f "chroma-fs.json" ]; then
-        if [ -n "$schemas_dir" ] && [ "$schema_off" = false ]; then
-            if validate_json_schema_file "chroma/chroma-fs.schema.json" "chroma-fs.json" "$schemas_dir"; then
-                ok "chroma-fs.json matches chroma-fs.schema.json"
-            else
-                err "chroma-fs.json failed JSON Schema validation"
-                had_err=1
-            fi
-        else
-            ok "chroma-fs.json present (schema skipped)"
-        fi
-    fi
-
-    if [ "$had_err" -ne 0 ]; then
-        die "Validation failed — fix chroma.json (and related files) then run chroma validate again."
-    fi
-
-    if [ "$schema_ok" -eq 1 ]; then
-        ok "Validation passed (schema + structure)"
-    else
-        ok "Validation passed (structure)"
-    fi
 }
 
 cmd_lint() {
@@ -1572,6 +1170,7 @@ case "$_cmd" in
     validate) shift; cmd_validate "$@" ;;
     lint) shift; cmd_lint "$@" ;;
     add) shift; cmd_add "$@" ;;
+    test) shift; cmd_test "$@" ;;
     fs) shift; cmd_fs "$@" ;;
     multiple) shift; cmd_multiple "$@" ;;
     help|--help|-h) usage ;;

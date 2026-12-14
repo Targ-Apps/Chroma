@@ -5,7 +5,10 @@
   "description": "Machine-readable catalog of third-party UMD/IIFE/global scripts for chroma add. Source of truth: Chroma/cli/legacy-libs/registry.json.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["registryVersion", "libraries"],
+  "required": [
+    "registryVersion",
+    "libraries"
+  ],
   "properties": {
     "$schema": {
       "type": "string",
@@ -18,7 +21,9 @@
     },
     "libraries": {
       "type": "array",
-      "items": { "$ref": "#/$defs/library" }
+      "items": {
+        "$ref": "#/$defs/library"
+      }
     }
   },
   "$defs": {
@@ -76,7 +81,9 @@
         "files": {
           "type": "array",
           "description": "Paths relative to the app root when source is vendor (third-party globals).",
-          "items": { "$ref": "#/$defs/file" }
+          "items": {
+            "$ref": "#/$defs/file"
+          }
         },
         "cdn": {
           "$ref": "#/$defs/cdn"
@@ -89,12 +96,24 @@
           "description": "Migration or security notes for maintainers."
         }
       },
-      "required": ["id", "name", "version", "cdn", "chromaJson", "categories", "files"]
+      "required": [
+        "id",
+        "name",
+        "version",
+        "cdn",
+        "chromaJson",
+        "categories",
+        "files"
+      ]
     },
     "file": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["path", "role"],
+      "required": [
+        "path",
+        "role",
+        "sha256"
+      ],
       "properties": {
         "path": {
           "type": "string",
@@ -103,24 +122,54 @@
         },
         "role": {
           "type": "string",
-          "enum": ["script", "style", "worker"],
+          "enum": [
+            "script",
+            "style",
+            "worker"
+          ],
           "description": "How the file is injected into the page or build."
         },
         "format": {
           "type": "string",
-          "enum": ["umd", "iife", "esm", "css"],
+          "enum": [
+            "umd",
+            "iife",
+            "esm",
+            "css"
+          ],
           "description": "Wire format; legacy globals are usually umd or iife."
         },
         "integrity": {
           "type": "string",
           "description": "Optional subresource integrity (sha384-…) for CDN or copied vendor files."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 (hex) of the exact bytes of the file. `chroma add` refuses anything else, whether it comes from the bundled mirror or from a CDN."
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Where this file is downloaded from when it differs from cdn.primary (libraries with several files)."
+        },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          },
+          "description": "Other URLs that serve the identical bytes (same sha256)."
         }
       }
     },
     "cdn": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["primary", "fallbacks"],
+      "required": [
+        "primary",
+        "fallbacks"
+      ],
       "properties": {
         "primary": {
           "type": "string",
@@ -128,7 +177,10 @@
         },
         "fallbacks": {
           "type": "array",
-          "items": { "type": "string", "format": "uri" },
+          "items": {
+            "type": "string",
+            "format": "uri"
+          },
           "description": "Ordered alternate CDNs (jsDelivr, unpkg, cdnjs, self-hosted mirror)."
         }
       }
@@ -136,7 +188,10 @@
     "chromaJsonGlobal": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["global", "hooks"],
+      "required": [
+        "global",
+        "hooks"
+      ],
       "description": "How chroma.json and loaders should treat a third-party global script.",
       "properties": {
         "global": {
@@ -147,7 +202,9 @@
         "hooks": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["load"],
+          "required": [
+            "load"
+          ],
           "properties": {
             "load": {
               "$ref": "#/$defs/loadHook",
@@ -161,7 +218,10 @@
             },
             "staticBuild": {
               "type": "string",
-              "enum": ["append-scripts", "none"],
+              "enum": [
+                "append-scripts",
+                "none"
+              ],
               "default": "append-scripts",
               "description": "For mode static: merge file paths into build.scripts."
             }
