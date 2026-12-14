@@ -1,6 +1,5 @@
 {
   "storage": {
-    "backend": "filesystem",
     "basePath": "./data",
     "indexedDb": {
       "dbName": "chroma-app",

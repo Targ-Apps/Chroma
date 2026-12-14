@@ -929,8 +929,11 @@ cmd_fs_init() {
         cat > chroma-fs.json <<'EOF'
 {
   "storage": {
-    "backend": "filesystem",
-    "basePath": "./data"
+    "basePath": "./data",
+    "indexedDb": {
+      "dbName": "chroma-fs",
+      "storeName": "files"
+    }
   }
 }
 EOF
