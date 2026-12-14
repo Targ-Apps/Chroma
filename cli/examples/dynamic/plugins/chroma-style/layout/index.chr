@@ -1,0 +1,115 @@
+import { e } from "../../../pkg/chroma.js";
+
+/**
+ * Layout primitives of @chroma/style: Container, Stack, Row, Grid, Cluster, Center and Sidebar.
+ *
+ * One breakpoint scale for the whole system: compact (< 48rem), medium (48rem to < 64rem) and expanded (>= 64rem); the CSS also
+ * reads the finer steps base, sm (40rem), md (48rem), lg (64rem) and xl (80rem). Every responsive prop takes either a value or an
+ * object with those keys: `cols={{ base: 1, md: 2, lg: 4 }}`. The values travel as CSS variables (--cs-<prop>-<step>), so the
+ * generator does not have to see the numbers; the classes (`cs-stack`, `cs-grid`, …) live in components.css and are only emitted
+ * when an app imports this module. Spacing follows the theme scale (`gap: 4` is `calc(var(--spacing) * 4)`, the same as `gap-4`) or any CSS length (`gap: "2rem"`).
+ *
+ * Equivalent in utility classes when you do not need a component: `grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4`,
+ * `compact:flex-col`, `expanded:flex-row`, and container queries with `@md:` (see the Chroma-Style documentation).
+ */
+
+const STEPS = ["base", "sm", "md", "lg", "xl"];
+
+const space = (v) => (typeof v === "number" ? `calc(var(--spacing, 0.25rem) * ${v})` : v);
+const plain = (v) => v;
+
+/** `responsiveVars("cols", { base: 1, md: 2 })` → `--cs-cols-base:1;--cs-cols-md:2`. A bare value is the `base` step. */
+export function responsiveVars(name, value, format = plain) {
+    if (value === undefined || value === null) return "";
+    const map = typeof value === "object" ? value : { base: value };
+    return STEPS.filter((step) => map[step] !== undefined)
+        .map((step) => `--cs-${name}-${step}:${format(map[step])}`)
+        .join(";");
+}
+
+const join = (...parts) => parts.filter(Boolean).join(";");
+const classes = (base, extra) => (extra ? `${base} ${extra}` : base);
+
+/** The attributes every primitive shares: `class`, `style` (extra declarations) and `id`/aria passthrough. */
+function common(props, base, vars) {
+    const { as, children, class: extra, style, gap, align, justify, ...rest } = props;
+    const own = join(responsiveVars("gap", gap, space), align ? `--cs-align:${align}` : "", justify ? `--cs-justify:${justify}` : "", ...vars, style);
+    const attrs = { ...rest, class: classes(base, extra) };
+    if (own) attrs.style = own;
+    return { tag: as, attrs, children };
+}
+
+/** Centered column with a maximum width and responsive side padding. Props: max (CSS length), query (makes it a container for `@md:` variants), as. */
+export function Container(props) {
+    const { max, query, as = "div", children, class: extra, style, ...rest } = props;
+    const attrs = { ...rest, class: classes("cs-container", extra) };
+    const own = join(max ? `--cs-max:${max}` : "", style);
+    if (own) attrs.style = own;
+    if (query) attrs["data-query"] = "";
+    return e(as, attrs, children);
+}
+
+/** Vertical stack with a responsive `gap`. Props: gap, align (CSS align-items), justify, as. */
+export function Stack(props) {
+    const { tag, attrs, children } = common(props, "cs-stack", []);
+    return e(tag ?? "div", attrs, children);
+}
+
+/** Horizontal row with a responsive `gap`. Props: gap, align, justify, wrap, stackOnCompact (becomes a column below 48rem), as. */
+export function Row(props) {
+    const { wrap, stackOnCompact, ...rest } = props;
+    const { tag, attrs, children } = common(rest, "cs-row", [wrap ? "--cs-wrap:wrap" : ""]);
+    if (stackOnCompact) attrs["data-stack"] = "compact";
+    return e(tag ?? "div", attrs, children);
+}
+
+/** Wrapping group (tags, buttons) that breaks onto several lines. Props: gap, align, justify, as. */
+export function Cluster(props) {
+    const { tag, attrs, children } = common(props, "cs-cluster", []);
+    return e(tag ?? "div", attrs, children);
+}
+
+/** Centers its content in both axes. Props: minHeight (CSS length), as. */
+export function Center(props) {
+    const { minHeight, ...rest } = props;
+    const { tag, attrs, children } = common(rest, "cs-center", [minHeight ? `--cs-min-h:${minHeight}` : ""]);
+    return e(tag ?? "div", attrs, children);
+}
+
+/** Grid. `cols` is responsive (`{ base: 1, md: 2, lg: 4 }`); `minItem` ("14rem") switches to auto-fit columns instead. Props: gap, align, as. */
+export function Grid(props) {
+    const { cols, minItem, ...rest } = props;
+    const { tag, attrs, children } = common(rest, "cs-grid", [responsiveVars("cols", cols), minItem ? `--cs-min:${minItem}` : ""]);
+    if (minItem) attrs["data-fit"] = "";
+    return e(tag ?? "div", attrs, children);
+}
+
+/**
+ * Page shell with a side navigation: fixed column from 48rem (narrow) and 64rem (full width), drawer below 48rem.
+ * Props: nav (the navigation content), open (getter, `() => boolean`), onClose (called by the scrim and by Escape), width (expanded width),
+ * navLabel (aria-label of the navigation), children (the main content).
+ */
+export function Sidebar(props) {
+    const { nav, open = () => false, onClose, width, navLabel = "Navigation", children, class: extra, style } = props;
+    const own = join(width ? `--cs-sidebar-w:${width}` : "", style);
+    const attrs = { class: classes("cs-sidebar", extra) };
+    if (own) attrs.style = own;
+    return e(
+        "div",
+        attrs,
+        e(
+            "nav",
+            {
+                class: "cs-sidebar__nav",
+                "aria-label": navLabel,
+                "data-open": () => (open() ? "true" : "false"),
+                onKeydown: (event) => {
+                    if (event.key === "Escape" && onClose) onClose();
+                },
+            },
+            nav,
+        ),
+        e("div", { class: "cs-sidebar__scrim", hidden: () => !open(), onClick: () => onClose && onClose(), "aria-hidden": "true" }),
+        e("main", { class: "cs-sidebar__main" }, children),
+    );
+}

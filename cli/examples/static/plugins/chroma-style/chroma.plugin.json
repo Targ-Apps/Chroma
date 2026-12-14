@@ -1,7 +1,7 @@
 {
   "name": "chroma-style",
   "package": "@chroma/style",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Design tokens, tw() class merge, prose and cva presets for Chroma apps. Its CSS generator ships with the Chroma CLI as the build plugin chroma-style.",
   "entry": "index.js",
   "loadAs": "style",

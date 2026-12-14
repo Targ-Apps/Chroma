@@ -50,6 +50,13 @@ export const NAMED_DATA = {
 
 const MEDIA = { "motion-safe": "(prefers-reduced-motion: no-preference)", "motion-reduce": "(prefers-reduced-motion: reduce)", "contrast-more": "(prefers-contrast: more)", "forced-colors": "(forced-colors: active)", print: "print", portrait: "(orientation: portrait)", landscape: "(orientation: landscape)" };
 
+/** Variantes de elemento de `prose` (`prose-a:underline`): apuntan al elemento dentro del bloque, salvo dentro de `not-prose`. */
+export const PROSE_ELEMENTS = {
+  headings: "h1,h2,h3,h4,h5,h6,th", h1: "h1", h2: "h2", h3: "h3", h4: "h4", p: "p", a: "a", blockquote: "blockquote", figure: "figure", figcaption: "figcaption",
+  strong: "strong", em: "em", kbd: "kbd", code: "code", pre: "pre", ol: "ol", ul: "ul", li: "li", table: "table", thead: "thead", tr: "tr", th: "th", td: "td",
+  img: "img", video: "video", hr: "hr", lead: '[class~="lead"]',
+};
+
 /** Extensible: variantes propias { nombre: { rank?: string, sels?: string[], at?: string } } (build.mjs --config). */
 export const customVariants = {};
 
@@ -88,6 +95,10 @@ export function resolveVariant(name, cfg = {}) {
   if (name in MEDIA) return { rank: rankOf(name), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@media ${MEDIA[name]}`] }) };
   const bp = { ...breakpoints, ...(cfg.breakpoints ?? {}) };
   if (name in bp) return { rank: rankOf(name), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@media (width >= ${bp[name]})`] }) };
+  // Escala unica de layout: compact (< md), medium (md a < lg) y expanded (>= lg).
+  if (name === "compact") return { rank: rankOf("max"), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@media (width < ${bp.md})`] }) };
+  if (name === "medium") return { rank: rankOf("md"), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@media (width >= ${bp.md}) and (width < ${bp.lg})`] }) };
+  if (name === "expanded") return { rank: rankOf("lg"), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@media (width >= ${bp.lg})`] }) };
   let m;
   if ((m = name.match(/^max-(.+)$/))) {
     const v = m[1] in bp ? bp[m[1]] : bracket(m[1]);
@@ -97,6 +108,10 @@ export function resolveVariant(name, cfg = {}) {
   if ((m = name.match(/^@(max-)?([^/]+)(?:\/(.+))?$/))) {
     const v = m[2] in containerQueries ? containerQueries[m[2]] : bracket(m[2]);
     if (v) return { rank: rankOf("container"), apply: (ctx) => ({ sels: ctx.sels, at: [...ctx.at, `@container ${m[3] ? m[3] + " " : ""}(width ${m[1] ? "<" : ">="} ${v})`] }) };
+  }
+  if (name.startsWith("prose-") && name.slice(6) in PROSE_ELEMENTS) {
+    const el = PROSE_ELEMENTS[name.slice(6)];
+    return { rank: rankOf("child"), apply: (ctx) => ({ sels: ctx.sels.map((s) => `${s} :is(:where(${el}):not(:where([class~="not-prose"],[class~="not-prose"] *)))`), at: ctx.at }) };
   }
   if (name === "*") return { rank: rankOf("child"), apply: (ctx) => ({ sels: ctx.sels.map((s) => `:is(${s} > *)`), at: ctx.at }) };
   if (name === "**") return { rank: rankOf("child"), apply: (ctx) => ({ sels: ctx.sels.map((s) => `:is(${s} *)`), at: ctx.at }) };

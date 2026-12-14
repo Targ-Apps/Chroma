@@ -190,6 +190,38 @@ const TF = "var(--cs-rotate-x, ) var(--cs-rotate-y, ) var(--cs-rotate-z, ) var(-
 S({ transform: [["transform", TF]], "transform-cpu": [["transform", TF]], "transform-gpu": [["transform", `translateZ(0) ${TF}`]], "transform-none": "transform: none",
   "transform-3d": "transform-style: preserve-3d", "transform-flat": "transform-style: flat", "backface-hidden": "backface-visibility: hidden", "backface-visible": "backface-visibility: visible" });
 
+// transformaciones 3D y perspectiva
+for (const ax of ["x", "y", "z"]) add(`rotate-${ax}`, (rest, ctx) => { const v = isNumber(rest) ? `${ctx.neg ? "-" : ""}${rest}deg` : parseArb(rest)?.value; if (!v) return null; ctx.uses.add("transform"); return [[`--cs-rotate-${ax}`, `rotate${ax.toUpperCase()}(${v})`], ["transform", TF]]; });
+const PERSPECTIVE = { dramatic: "100px", near: "300px", normal: "500px", midrange: "800px", distant: "1200px", none: "none" };
+add("perspective", (rest) => (rest in PERSPECTIVE ? [["perspective", PERSPECTIVE[rest]]] : (parseArb(rest) ? [["perspective", parseArb(rest).value]] : null)));
+const ORIGINS = { center: "center", top: "top", "top-right": "top right", right: "right", "bottom-right": "bottom right", bottom: "bottom", "bottom-left": "bottom left", left: "left", "top-left": "top left" };
+add("perspective-origin", (rest) => (rest in ORIGINS ? [["perspective-origin", ORIGINS[rest]]] : (parseArb(rest) ? [["perspective-origin", parseArb(rest).value]] : null)));
+
+// sombras de texto, ancho de fuente, contencion y mascaras
+const TEXT_SHADOWS = {
+  "2xs": "0px 1px 0px rgb(0 0 0 / 0.15)", xs: "0px 1px 1px rgb(0 0 0 / 0.2)",
+  sm: "0px 1px 0px rgb(0 0 0 / 0.075), 0px 1px 1px rgb(0 0 0 / 0.075), 0px 2px 2px rgb(0 0 0 / 0.075)",
+  md: "0px 1px 1px rgb(0 0 0 / 0.1), 0px 1px 2px rgb(0 0 0 / 0.1), 0px 2px 4px rgb(0 0 0 / 0.1)",
+  lg: "0px 1px 2px rgb(0 0 0 / 0.1), 0px 3px 2px rgb(0 0 0 / 0.1), 0px 4px 8px rgb(0 0 0 / 0.1)", none: "none",
+};
+add("text-shadow", (rest) => (rest in TEXT_SHADOWS ? [["text-shadow", TEXT_SHADOWS[rest]]] : (parseArb(rest) ? [["text-shadow", parseArb(rest).value]] : null)));
+const STRETCH = { "ultra-condensed": "50%", "extra-condensed": "62.5%", condensed: "75%", "semi-condensed": "87.5%", normal: "100%", "semi-expanded": "112.5%", expanded: "125%", "extra-expanded": "150%", "ultra-expanded": "200%" };
+add("font-stretch", (rest) => (rest in STRETCH ? [["font-stretch", STRETCH[rest]]] : /^\d+(\.\d+)?%$/.test(rest) ? [["font-stretch", rest]] : (parseArb(rest) ? [["font-stretch", parseArb(rest).value]] : null)));
+S({ "contain-none": "contain: none", "contain-content": "contain: content", "contain-strict": "contain: strict", "contain-size": "contain: size", "contain-inline-size": "contain: inline-size", "contain-layout": "contain: layout", "contain-paint": "contain: paint", "contain-style": "contain: style" });
+add("contain", (rest) => (parseArb(rest) ? [["contain", parseArb(rest).value]] : null));
+S({
+  "mask-none": "mask-image: none", "mask-repeat": "mask-repeat: repeat", "mask-no-repeat": "mask-repeat: no-repeat", "mask-repeat-x": "mask-repeat: repeat-x", "mask-repeat-y": "mask-repeat: repeat-y",
+  "mask-repeat-space": "mask-repeat: space", "mask-repeat-round": "mask-repeat: round", "mask-auto": "mask-size: auto", "mask-cover": "mask-size: cover", "mask-contain": "mask-size: contain",
+  "mask-center": "mask-position: center", "mask-top": "mask-position: top", "mask-top-right": "mask-position: top right", "mask-right": "mask-position: right", "mask-bottom-right": "mask-position: bottom right",
+  "mask-bottom": "mask-position: bottom", "mask-bottom-left": "mask-position: bottom left", "mask-left": "mask-position: left", "mask-top-left": "mask-position: top left",
+  "mask-alpha": "mask-mode: alpha", "mask-luminance": "mask-mode: luminance", "mask-match": "mask-mode: match-source",
+  "mask-add": "mask-composite: add", "mask-subtract": "mask-composite: subtract", "mask-intersect": "mask-composite: intersect", "mask-exclude": "mask-composite: exclude",
+  "mask-clip-border": "mask-clip: border-box", "mask-clip-padding": "mask-clip: padding-box", "mask-clip-content": "mask-clip: content-box", "mask-clip-fill": "mask-clip: fill-box", "mask-clip-stroke": "mask-clip: stroke-box", "mask-clip-view": "mask-clip: view-box", "mask-no-clip": "mask-clip: no-clip",
+  "mask-origin-border": "mask-origin: border-box", "mask-origin-padding": "mask-origin: padding-box", "mask-origin-content": "mask-origin: content-box", "mask-origin-fill": "mask-origin: fill-box", "mask-origin-stroke": "mask-origin: stroke-box", "mask-origin-view": "mask-origin: view-box",
+  "mask-type-alpha": "mask-type: alpha", "mask-type-luminance": "mask-type: luminance",
+});
+add("mask", (rest) => (parseArb(rest) ? [["mask-image", parseArb(rest).value]] : null));
+
 // animaciones
 add("animate", (rest, ctx) => {
   if (rest in animations) { ctx.animation = animations[rest].split(" ")[0]; return [["animation", animations[rest]]]; }

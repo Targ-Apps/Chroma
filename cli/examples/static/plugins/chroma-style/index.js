@@ -13,7 +13,7 @@
 import { createVariants, createPresets } from "./variants.js";
 import { twMerge, tw as twAlias, createTw } from "./tw.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 /** Hojas que enlaza `injectStyles()` (en este orden: define el orden de capas tokens < base < components < utilities). */
 const STYLESHEETS = ["tokens.css", "base.css", "utilities.css"];

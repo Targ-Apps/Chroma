@@ -2,6 +2,12 @@
 
 All notable changes to the Chroma engine and CLI are documented here.
 
+## Unreleased
+
+- New: `routing: { "mode": "history", "fallback": "/index.html" }` in `chroma.json`: `chroma dev` and `chroma preview` answer unknown route-like paths (no file extension) with the app shell, so `createRouter({ mode: "history" })` apps work on reload and deep links; files that do not exist stay 404 (CHR-8, SRV-4).
+- Plugins: `chroma-style` 0.4.0. New utilities: `text-shadow-*`, `font-stretch-*`, `contain-*`, `mask-*`, `rotate-x/y/z-*`, `perspective-*`, `perspective-origin-*`. New variants: `prose-a:`, `prose-headings:`, `prose-code:` and the rest of the element variants, responsive prose sizes (`md:prose-lg`), and the layout scale `compact:`, `medium:`, `expanded:`. New layout components (`Container`, `Stack`, `Row`, `Grid`, `Cluster`, `Center`, `Sidebar`) in `plugins/chroma-style/layout/`, scanned automatically when an app imports them, with the density scale `cs-density-*` and `cs-touch` (STY-3, STY-4, STY-8).
+- Test: the class grammar of Chroma-Style exists in JavaScript and in Rust; both now read the same corpus (`Chroma-Style/test/corpus.json`) and CI fails when they disagree (STY-2). `scripts/sync-chroma-plugins.sh --check` also covers the vendored copies inside the apps (STY-6).
+
 ## 0.9.0
 
 - New: `chroma test` runs the tests of an app or plugin (`*.test.js`, `*.test.mjs`, `*.test.chr`) in headless Firefox with the `@chroma/t2t/test` API: unit, component, browser, persistence and visual-regression tests, with source-mapped failure locations, `--json`/`--junit` reports, `--watch`, `--update-visual`, and compatibility with `node:test`/`node:assert`. No Node.js, no npm. Exit code 0 passed, 1 a test failed, 2 the run could not happen (T2T-9, T2T-10).

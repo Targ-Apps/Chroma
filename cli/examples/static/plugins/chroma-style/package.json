@@ -1,6 +1,6 @@
 {
   "name": "@chroma/style",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Design tokens, tw() class merge, prose and cva/cx presets for Chroma. The utility-CSS generator is the native chroma-style build plugin of the Chroma CLI.",
   "type": "module",
   "license": "GPL-3.0-or-later",
