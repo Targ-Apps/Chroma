@@ -5,13 +5,21 @@
 # If Windows blocks script execution, run first:
 #   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
-param(
-    [Parameter(Position = 0)]
-    [string]$Command = "help",
-
-    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
-    [string[]]$Rest = @()
-)
+# Use the native CLI arguments so PowerShell cannot consume options as common
+# parameters (for example, -v and --verbose). Keep the named PowerShell form.
+$Command = 'help'
+[string[]]$Rest = @()
+if ($args.Count) {
+    $offset = if ($args[0] -eq '-Command' -and $args.Count -gt 1) { 1 } else { 0 }
+    $Command = $args[$offset]
+    $offset++
+    if ($offset -eq 2 -and $args.Count -gt 2 -and $args[2] -eq '-Rest') { $offset++ }
+    if ($args.Count -eq ($offset + 1)) {
+        $Rest = $args[$offset]
+    } elseif ($args.Count -gt $offset) {
+        $Rest = $args[$offset..($args.Count - 1)]
+    }
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -167,8 +175,10 @@ function Show-Usage {
     Write-HelpBody 'Run the bundled project, plugin and .chr syntax rules.'
     Write-HelpKv 'Needs' 'Node.js 20 or newer; no npm or npx'
 
-    Write-HelpCmd 'validate'
-    Write-HelpBody 'Validate chroma.json (schema + structure); warns about node_modules, package.json dependencies and compile scripts\.'
+    Write-HelpCmd 'validate [--strict] [--no-schema]'
+    Write-HelpBody 'Check chroma.json, chroma-fs.json, plugins and build scripts.'
+    Write-HelpKv '--strict' 'Fail on Node/npm leftovers.'
+    Write-HelpKv '--no-schema' 'Run structural checks without a JSON Schema catalog.'
     Write-HelpKv 'When' 'Before dev or build'
 
     Write-HelpCmd 'add <lib-id> [--list] [--force] [--dry-run] [--registry <path>]'
@@ -641,6 +651,9 @@ function Invoke-EngineProjectCommand {
         Fail "engine binary not found at $ChromaEngineBin. Run 'chroma install'."
     }
     $env:CHROMA_HOME = $ChromaHome
+    # Windows PowerShell 5.1 treats redirected native stderr as an error record.
+    # Preserve the engine's diagnostic stream and use its actual exit status.
+    $ErrorActionPreference = 'Continue'
     & $ChromaEngineBin $Command @Arguments
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
@@ -711,27 +724,6 @@ function Invoke-ChromaFsInit {
 }
 '@ | Set-Content -Path "chroma-fs.json" -Encoding UTF8
         Ok "Created chroma-fs.json (backend: indexeddb)"
-    }
-}
-
-# Chroma projects have no Node, no npm and no node_modules: flag leftovers of the old toolchain.
-    if (Test-Path "node_modules") {
-        Warn "node_modules/ found: Chroma projects have no node_modules. Delete it; import with relative paths or URLs."
-    }
-    if (Test-Path "package.json") {
-        $raw = (Get-Content -Raw "package.json") -replace "[\r\n]", ""
-        if ($raw -match '"(dependencies|devDependencies|optionalDependencies|peerDependencies)"\s*:\s*\{\s*"') {
-            Warn "package.json declares dependencies: Chroma has no npm. Delete package.json."
-        } elseif ($raw -match '"scripts"\s*:\s*\{[^}]*(npm |npx |node |esbuild|vite|webpack|rollup|tsc)') {
-            Warn "package.json scripts call npm/node tools: use chroma dev, chroma preview and chroma build instead."
-        }
-    }
-    if (Test-Path "scripts") {
-        $hits = Get-ChildItem -Path "scripts" -Recurse -Depth 1 -File -Include *.mjs, *.js, *.cjs, *.ts, *.sh, *.ps1 -ErrorAction SilentlyContinue |
-            Where-Object { Select-String -Path $_.FullName -Pattern 'esbuild|rollup|webpack|terser|minif|bundl|require\(|node:|npm |npx ' -Quiet }
-        if ($hits) {
-            Warn "scripts/ holds build scripts that Chroma no longer runs: $(($hits | ForEach-Object { $_.FullName }) -join ' ') — chroma build compiles by itself; remove them from the project."
-        }
     }
 }
 
