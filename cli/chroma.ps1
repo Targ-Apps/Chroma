@@ -47,8 +47,8 @@ function Fail($msg) { Err $msg; exit 1 }
 # package), or $CHROMA_HOME/VERSION after `chroma install`.
 function Get-ChromaVersionRaw {
     $candidates = @(
-        (Join-Path $RepoDir "VERSION"),
         (Join-Path $CliDir "VERSION"),
+        (Join-Path $RepoDir "VERSION"),
         (Join-Path $ChromaHome "VERSION")
     )
     foreach ($f in $candidates) {
@@ -71,7 +71,7 @@ function Show-ChromaStartup {
 
 function Install-VersionFile {
     $versionSrc = $null
-    foreach ($candidate in @((Join-Path $RepoDir "VERSION"), (Join-Path $CliDir "VERSION"))) {
+    foreach ($candidate in @((Join-Path $CliDir "VERSION"), (Join-Path $RepoDir "VERSION"))) {
         if (Test-Path $candidate) { $versionSrc = $candidate; break }
     }
     if ($versionSrc) {
@@ -130,11 +130,12 @@ function Show-Usage {
 
     Write-HelpSection 'COMMANDS'
 
-    Write-HelpCmd 'install [--no-rebase-root]'
+    Write-HelpCmd 'install [--no-rebase-root] [--no-path]'
     Write-HelpBody 'Provision CHROMA_HOME: engine.exe, templates, pkg\, plugins, chroma on PATH.'
     Write-HelpKv 'When' 'First setup, after upgrading Chroma, or to fix a broken install'
     Write-HelpKv 'Why' 'new, dev, and build expect $env:CHROMA_HOME\bin (run: .\cli\chroma.ps1 install)'
-    Write-HelpKv 'Default' 'Wipes CHROMA_HOME and reinstalls (clean slate)'
+    Write-HelpKv 'Default' 'Source installs reset CHROMA_HOME. Windows packages update bundled components in place.'
+    Write-HelpKv '--no-path' 'Do not change the user PATH. Run bin\chroma.cmd directly.'
     Write-HelpKv 'Flag' '--no-rebase-root — update in place without deleting CHROMA_HOME first'
 
     Write-HelpCmd 'new <name> [--template static|dynamic|standard]'
@@ -341,17 +342,49 @@ function Install-Chroma {
     # with Cargo.toml/src\ next to cli\ — can build and rebuild from source)
     # or from a standalone Chroma-CLI package (chroma.ps1 at the package
     # root, with a prebuilt pkg\ next to it and no Rust source at all).
-    $monorepoMode = Test-Path (Join-Path $RepoDir "Cargo.toml")
-    if (-not $monorepoMode -and -not (Test-Path (Join-Path $CliDir "pkg"))) {
-        Fail "Neither a Chroma checkout (Cargo.toml next to cli/) nor a prebuilt pkg/ next to this script was found."
+    # A package with a missing runtime must not fall back to source installation.
+    $standalone = (Test-Path -LiteralPath (Join-Path $CliDir 'pkg') -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $CliDir 'VERSION') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $CliDir 'SHA256SUMS') -PathType Leaf)
+    $monorepoMode = !$standalone -and (Test-Path -LiteralPath (Join-Path $RepoDir 'Cargo.toml') -PathType Leaf)
+    if (!$standalone -and !$monorepoMode) {
+        Fail 'Expected a Chroma checkout or an unpacked Windows package with pkg/.'
     }
 
-    if (-not $noRebaseRoot -and (Test-Path $ChromaHome)) {
+    # Do not change an installation until the selected release has been checked.
+    $engineArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+        'X64' { 'x64' }
+        'Arm64' { 'arm64' }
+        default { Fail "Unsupported engine architecture: $($_). Supported architectures are x64 and arm64." }
+    }
+    $engineName = "engine-windows-$engineArch.exe"
+    $enginePrebuilt = Join-Path $CliDir "engine-server/$engineName"
+    if (!(Test-Path -LiteralPath $enginePrebuilt -PathType Leaf)) {
+        Fail "Prebuilt engine for Windows/$engineArch not found at $enginePrebuilt. This platform is not included in this CLI package."
+    }
+    if ($standalone) {
+        foreach ($file in 'VERSION', 'pkg/chroma.js', 'pkg/chroma_bg.wasm', 'examples/static/chroma.json', 'SHA256SUMS') {
+            if (!(Test-Path -LiteralPath (Join-Path $CliDir $file) -PathType Leaf)) { Fail "Incomplete CLI package: $file" }
+        }
+        $entries = Get-Content -LiteralPath (Join-Path $CliDir 'SHA256SUMS') -Encoding ASCII
+        $artifacts = @("engine-server/$engineName")
+        # Older universal archives contain chroma.sh and only list native engines.
+        if (!(Test-Path -LiteralPath (Join-Path $CliDir 'chroma.sh') -PathType Leaf) -or
+            ($entries -match '  pkg/chroma_bg\.wasm$')) {
+            $artifacts += 'pkg/chroma_bg.wasm'
+        }
+        foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $CliDir $file) -Algorithm SHA256).Hash
+            if ($entries -notcontains "$hash  $file") { Fail "SHA-256 mismatch or missing checksum for $file." }
+        }
+    }
+
+    if ($monorepoMode -and -not $noRebaseRoot -and (Test-Path $ChromaHome)) {
         Info "Wiping $ChromaHome for a clean reinstall (use --no-rebase-root to update in place)..."
         Remove-Item -Recurse -Force $ChromaHome
     }
 
-    if (Test-Path $ChromaEngineSrc) { Remove-Item -Recurse -Force $ChromaEngineSrc }
+    if ($monorepoMode -and (Test-Path $ChromaEngineSrc)) { Remove-Item -Recurse -Force $ChromaEngineSrc }
     New-Item -ItemType Directory -Force -Path (Join-Path $ChromaEngineSrc "pkg") | Out-Null
 
     if ($monorepoMode) {
@@ -408,14 +441,6 @@ function Install-Chroma {
     }
 
     Info "Installing the dev-server binary (engine)..."
-    $engineArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()) {
-        'X64' { 'x64' }
-        'Arm64' { 'arm64' }
-        default { Fail "Unsupported engine architecture: $($_). Supported architectures are x64 and arm64." }
-    }
-    $engineName = "engine-windows-$engineArch.exe"
-    $enginePrebuilt = Join-Path $CliDir "engine-server/$engineName"
-    if (-not (Test-Path $enginePrebuilt)) { Fail "Prebuilt engine for Windows/$engineArch not found at $enginePrebuilt. This platform is not included in this CLI package." }
     New-Item -ItemType Directory -Force -Path $ChromaBin | Out-Null
     Copy-Item -Force $enginePrebuilt $ChromaEngineBin
     Ok "engine.exe ready at $ChromaEngineBin"
@@ -432,7 +457,7 @@ function Install-Chroma {
     }
 
     Info "Copying templates..."
-    if (Test-Path $ChromaTemplates) { Remove-Item -Recurse -Force $ChromaTemplates }
+    if ($monorepoMode -and (Test-Path $ChromaTemplates)) { Remove-Item -Recurse -Force $ChromaTemplates }
     New-Item -ItemType Directory -Force -Path $ChromaTemplates | Out-Null
     Copy-Item -Recurse -Force (Join-Path $CliDir "examples/*") $ChromaTemplates
     Ok "Templates ready at $ChromaTemplates (static, dynamic, standard)"
@@ -458,8 +483,22 @@ function Install-Chroma {
         Ok "Legacy library registry installed at $legacyDest\registry.json"
     }
 
-    Install-Plugins
-    Install-Desktop
+    if ($standalone) {
+        # A release must never discover and build adjacent source projects.
+        foreach ($folder in 'plugins', 'schemas') {
+            $source = Join-Path $CliDir $folder
+            if (Test-Path -LiteralPath $source -PathType Container) {
+                $dest = Join-Path $ChromaHome $folder
+                [void][IO.Directory]::CreateDirectory($dest)
+                Copy-Item -Recurse -Force (Join-Path $source '*') $dest
+            }
+        }
+        $desktop = Join-Path $CliDir 'desktop/chroma-desktop.exe'
+        if (Test-Path -LiteralPath $desktop -PathType Leaf) { Copy-Item -LiteralPath $desktop -Destination $ChromaDesktopBin -Force }
+    } else {
+        Install-Plugins
+        Install-Desktop
+    }
 
     Info "Installing the 'chroma' command..."
     Copy-Item -Force $PSCommandPath (Join-Path $ChromaBin "chroma.ps1")
@@ -470,13 +509,17 @@ function Install-Chroma {
 
     Install-VersionFile
 
-    Add-ChromaToPath
+    if ($Arguments -notcontains "--no-path") { Add-ChromaToPath }
 
     Write-Host ""
     Ok "Chroma environment ready ($(Get-ChromaVersionString))."
-    Write-Host "  Open a new terminal and try:"
-    Write-Host "    chroma new my-app --template static"
-    Write-Host "    cd my-app; chroma dev"
+    if ($Arguments -contains "--no-path") {
+        Write-Host "  Run the installed command at $shimPath"
+    } else {
+        Write-Host "  Open a new terminal and try:"
+        Write-Host "    chroma new my-app --template static"
+        Write-Host "    cd my-app; chroma dev"
+    }
 }
 
 function Add-ChromaToPath {

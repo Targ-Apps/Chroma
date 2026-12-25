@@ -12,6 +12,20 @@ cargo test
 
 `chroma install` (from a checkout, `./cli/chroma.sh install`) provisions the same toolchain and installs the `chroma` command.
 
+## Local Windows CLI archive
+
+Run these commands from this repository with Git, Windows PowerShell 5.1, the built web runtime in `pkg/` and the matching Windows release of Chroma Server. Use a new output directory. The schema catalog is optional and must contain `chroma/chroma.schema.json` when supplied.
+
+```powershell
+.\cli\scripts\build-chroma-cli.ps1 -Engine '..\Chroma-Server\target\release\engine.exe' -Schemas '..\targ-apps-docs\public\schemas' -OutputDirectory '..\windows-cli'
+$zip = Get-ChildItem '..\windows-cli\Chroma-CLI-*-windows-x64.zip'
+.\cli\tests\Test-WindowsPackage.ps1 -Archive $zip.FullName
+```
+
+The packager checks the PE architecture and runtime version. Use `-Architecture arm64` only with a native ARM64 executable. It includes the tracked templates, plugins, legacy registry and the prebuilt runtime. The ZIP has a checksum alongside it. Its internal `SHA256SUMS` covers the native engine and WASM. These hashes check file integrity. They do not authenticate the publisher.
+
+The test installs the extracted ZIP into a temporary directory with a minimal process PATH. It runs the installed command, checks repeat installation and verifies that invalid packages leave the installed engine and unrelated files intact. This distribution supports static apps without a development toolchain. It omits the optional standalone Node linter and Chroma Desktop.
+
 ## Versioning
 
 The canonical version is the single line in `VERSION`; `Cargo.toml` `[package].version` must match it. Bump it in the same change as any engine or CLI modification (patch: fix, minor: feature, major: breaking).
