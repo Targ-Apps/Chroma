@@ -4,6 +4,8 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
+## 0.9.1
+
 - Fix: on Windows, `chroma.ps1` failed to start in PowerShell 5.1 (`UnexpectedToken`); it now runs and passes user flags such as `--verbose` through to the engine.
 - New: `engine --version` (or `-V`) prints the version and exits instead of starting the static server.
 - Fix: the static server sends response headers and body in one write.
