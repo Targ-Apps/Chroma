@@ -4,6 +4,9 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
+- Fix: on Windows, `chroma.ps1` failed to start in PowerShell 5.1 (`UnexpectedToken`); it now runs and passes user flags such as `--verbose` through to the engine.
+- New: `engine --version` (or `-V`) prints the version and exits instead of starting the static server.
+- Fix: the static server sends response headers and body in one write.
 - New: `routing: { "mode": "history", "fallback": "/index.html" }` in `chroma.json`: `chroma dev` and `chroma preview` answer unknown route-like paths (no file extension) with the app shell, so `createRouter({ mode: "history" })` apps work on reload and deep links; files that do not exist stay 404.
 - Plugins: `chroma-style` 0.4.0. New utilities: `text-shadow-*`, `font-stretch-*`, `contain-*`, `mask-*`, `rotate-x/y/z-*`, `perspective-*`, `perspective-origin-*`. New variants: `prose-a:`, `prose-headings:`, `prose-code:` and the rest of the element variants, responsive prose sizes (`md:prose-lg`), and the layout scale `compact:`, `medium:`, `expanded:`. New layout components (`Container`, `Stack`, `Row`, `Grid`, `Cluster`, `Center`, `Sidebar`) in `plugins/chroma-style/layout/`, scanned automatically when an app imports them, with the density scale `cs-density-*` and `cs-touch`.
 - Fix: the `dynamic` and `standard` templates (and `chroma fs init` in a dynamic app) no longer force `"backend": "filesystem"` in `chroma-fs.json`. That backend only exists in Chroma Desktop, so a new app opened in a browser tab failed to mount with "Filesystem backend requires Chroma Desktop"; without `backend` Chroma-Fs uses IndexedDB in the browser and the filesystem in Desktop.
