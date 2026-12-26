@@ -16,6 +16,8 @@ irm https://docs.targapps.xyz/ps | iex
 
 Confirm with `chroma --version`. What each command needs (nothing beyond the CLI: no Node.js, no npm) and other install options: [Getting started](https://docs.targapps.xyz/docs/chroma/getting-started#prerequisites).
 
+For an offline Windows installation, verify the ZIP against its accompanying `SHA256SUMS`, extract it and run `.\chroma.ps1 install` in that folder. The package includes the runtime for static builds. To leave your user PATH unchanged, run `.\chroma.ps1 install --no-path` and use the printed path to `chroma.cmd`. The optional linter and Desktop are separate.
+
 ## Usage
 
 ```bash
