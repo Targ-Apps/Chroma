@@ -38,6 +38,34 @@ export function App() {
 }
 ```
 
+## Page routing
+
+Use `createRouter(routes, { mode: "pages" })` when each URL has its own HTML document.
+For example, a host can serve `dist/docs/api/index.html` at `/docs/api`. The engine
+mounts the matching screen once per document. For a dynamic pattern, list every
+generated pathname in `paths`.
+
+```js
+const router = createRouter([
+  { path: "/", component: Home },
+  { path: "/blog/:slug", paths: ["/blog/hello"], component: Post },
+], { mode: "pages" });
+
+router.navigate("/blog/hello?from=home#comments");
+```
+
+`navigate()` loads a new document for a declared, root-relative URL. Pass
+`{ replace: true }` to replace the current history entry. HTML links keep their
+native behavior. On the destination page, both `router.current()` and the
+component props include `params.slug === "hello"`, `query.from === "home"`
+and `hash === "#comments"`. A missing fragment yields `hash === ""`.
+
+Use canonical URL pathnames without query, fragment or trailing slash in the
+route table (except `/`). The build contract uses `routing.mode: "pages"` and
+the same `path` and `paths` fields in `routing.routes` in `chroma.json`. The
+engine consumes the route table passed to `createRouter`. Generating and serving
+the HTML files requires a compatible build and host.
+
 ## Documentation
 
 - [Getting started](https://docs.targapps.xyz/docs/chroma/getting-started)
