@@ -49,3 +49,19 @@ On Windows, `wasm-pack` 0.13.1 ignores the `geckodriver` on the `PATH` and downl
 ```bash
 wasm-pack test --headless --firefox --geckodriver /path/to/geckodriver.exe
 ```
+
+### Document navigation
+
+Run the pages integration test separately because navigating away would unload the
+WASM test runner. It needs Node.js 20+ (no npm packages), Firefox and geckodriver.
+Set `FIREFOX_BIN` and `GECKODRIVER` if the executables are outside the usual paths.
+
+```bash
+wasm-pack build --dev --target web
+node tests/pages-firefox.mjs
+```
+
+The test serves the web package on loopback, clicks through static, nested and
+dynamic routes and a native link, and checks the actual document requests,
+mounted component, query, fragment and history length. Pass a different web
+package directory as the first argument if needed.

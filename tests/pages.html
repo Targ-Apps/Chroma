@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chroma pages integration test</title>
+<button id="simple" onclick="router.navigate('/about')">About</button>
+<button id="nested" onclick="router.navigate('/docs/api', { replace: true })">API</button>
+<button id="dynamic" onclick="router.navigate('/blog/hello?from=api+docs#comments')">Post</button>
+<a id="link" href="/contact">Contact</a>
+<button id="fragment" onclick="router.navigate('/contact#comments')">Contact details</button>
+<main></main>
+<div id="comments"></div>
+<script>
+  async function mount() {
+    const { default: init, createRouter, hookState } = await import("/chroma.js");
+    await init();
+    const [getValue, setValue] = hookState(0);
+    const mounted = [];
+    const routes = [
+      { path: "/" },
+      { path: "/about" },
+      { path: "/docs/api" },
+      { path: "/blog/:slug", paths: ["/blog/hello"] },
+      { path: "/contact" },
+    ];
+    for (const route of routes) {
+      route.component = (props) => {
+        getValue();
+        mounted.push(props);
+        return document.createTextNode(route.path);
+      };
+    }
+
+    window.router = createRouter(routes, { mode: "pages" });
+    const main = document.querySelector("main");
+    main.append(router.View());
+    setValue(1); // Initial reads must not subscribe the entire page to updates.
+    const { path, params, query, hash } = router.current();
+    return { path, params, query, hash, mounted, screen: main.textContent, length: history.length };
+  }
+  // A fragment change can complete the click before the next document loads.
+  // Only the newly mounted document sends its own result.
+  mount().catch(error => ({ error: String(error) })).then(state =>
+    fetch("/mounted", { method: "POST", body: JSON.stringify(state) })
+  );
+</script>

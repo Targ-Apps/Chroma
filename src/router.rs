@@ -50,7 +50,21 @@
 //! Chroma's local dev/app servers (see `docs/architecture.mdx`) only serve
 //! static files by exact path with no SPA fallback, so a `pushState`d path
 //! would 404 on refresh. `"history"` mode is opt-in for hosts that do
-//! rewrite unknown paths to `index.html`.
+//! rewrite unknown paths to `index.html`. The opt-in `"pages"` mode uses
+//! document navigation and expects a generated HTML file for every declared
+//! route. A dynamic route lists its generated URLs in `paths`:
+//!
+//! ```js
+//! const router = createRouter([
+//!   { path: "/", component: Home },
+//!   { path: "/blog/:slug", paths: ["/blog/hello"], component: Post },
+//! ], { mode: "pages" });
+//! router.navigate("/blog/hello?from=home#comments");
+//! ```
+//!
+//! For `routing.mode: "pages"`, `/a/b` maps to `a/b/index.html`. The
+//! router returns the decoded query in `query` and the URL fragment, including
+//! its leading `#`, in `hash`. Normal anchors keep their browser behavior.
 
 use std::collections::HashMap;
 
@@ -205,6 +219,12 @@ fn split_location(location: &str) -> (&str, &str) {
     }
 }
 
+fn split_page_location(location: &str) -> (&str, &str, &str) {
+    let (base, hash) = location.split_at(location.find('#').unwrap_or(location.len()));
+    let (path, query) = split_location(base);
+    (path, query, hash)
+}
+
 /// The reserved verbs a route may implement. `Custom` covers everything
 /// else, dispatched with an explicit `op` tag so a single route can expose
 /// many named actions (webhook-style notifications, app-specific commands)
@@ -275,54 +295,123 @@ pub fn parse_query_js(input: String) -> JsValue {
     map_to_object(&parse_query(&input)).into()
 }
 
-// --- Location (mode: "hash" | "history") -------------------------------------
+// --- Browser location ---------------------------------------------------------
 
-fn current_location(mode: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutingMode {
+    Hash,
+    History,
+    Pages,
+}
+
+fn current_location(mode: RoutingMode) -> String {
     let Some(window) = web_sys::window() else {
         return String::new();
     };
     let location = window.location();
-    if mode == "history" {
-        format!(
-            "{}{}",
-            location.pathname().unwrap_or_default(),
-            location.search().unwrap_or_default()
-        )
-    } else {
+    if mode == RoutingMode::Hash {
         let hash = location.hash().unwrap_or_default();
-        hash.strip_prefix('#').unwrap_or(&hash).to_owned()
+        return hash.strip_prefix('#').unwrap_or(&hash).to_owned();
     }
+
+    let mut path = location.pathname().unwrap_or_default();
+    path.push_str(&location.search().unwrap_or_default());
+    if mode == RoutingMode::Pages {
+        path.push_str(&location.hash().unwrap_or_default());
+    }
+    path
 }
 
-fn navigate_to(mode: &str, path: &str, replace: bool) {
+fn navigate_to(mode: RoutingMode, path: &str, replace: bool) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    if mode == "history" {
-        let Ok(history) = window.history() else {
-            return;
-        };
-        if replace {
-            history.replace_state_with_url(&JsValue::NULL, "", Some(path)).ok();
-        } else {
-            history.push_state_with_url(&JsValue::NULL, "", Some(path)).ok();
+    let location = window.location();
+    match mode {
+        RoutingMode::Pages => {
+            // Assigning just a new fragment would keep the old document alive.
+            // A normal <a href="#..."> retains native fragment scrolling.
+            let fragment_only = path
+                .split_once('#')
+                .is_some_and(|(base, _)| base == current_location(RoutingMode::History));
+            let result = if replace {
+                location.replace(path)
+            } else {
+                location.assign(path)
+            };
+            if result.is_ok() && fragment_only {
+                location.reload().ok();
+            }
         }
-    } else {
-        let location = window.location();
-        if replace {
-            location.replace(&format!("#{path}")).ok();
-        } else {
-            location.set_hash(path).ok();
+        RoutingMode::History => {
+            let Ok(history) = window.history() else {
+                return;
+            };
+            if replace {
+                history
+                    .replace_state_with_url(&JsValue::NULL, "", Some(path))
+                    .ok();
+            } else {
+                history
+                    .push_state_with_url(&JsValue::NULL, "", Some(path))
+                    .ok();
+            }
+        }
+        RoutingMode::Hash => {
+            if replace {
+                location.replace(&format!("#{path}")).ok();
+            } else {
+                location.set_hash(path).ok();
+            }
         }
     }
 }
 
-// --- Matching against a live route table -------------------------------------
+/// Reject destinations that a browser could resolve to another origin or
+/// normalize to a different page. Query and fragment never select a file.
+fn safe_pages_location(location: &str) -> bool {
+    if location.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let (path, _, _) = split_page_location(location);
+    if path == "/" {
+        return true;
+    }
+    let Some(tail) = path.strip_prefix('/') else {
+        return false;
+    };
+    tail.split('/').all(|segment| {
+        // Only canonical URL paths are declared. Check escapes before decoding
+        // so a truncated or malformed escape cannot pass the file-name check.
+        if segment.is_empty()
+            || segment.split('%').skip(1).any(|suffix| {
+                !suffix
+                    .as_bytes()
+                    .get(..2)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            })
+        {
+            return false;
+        }
+        let decoded = decode_component(segment);
+        !matches!(decoded.as_str(), "." | "..")
+            && !decoded.contains(['/', '\\'])
+            && !decoded.bytes().any(|b| b.is_ascii_control())
+    })
+}
 
-/// `{ route, path, params, query } | null` for the first route whose
-/// pattern matches `location` (path + optional `?search`).
-fn build_match_result(routes: &js_sys::Array, location: &str) -> JsValue {
-    let (path, search) = split_location(location);
+/// Returns the first matching route. Pages mode limits dynamic routes to
+/// concrete destinations in their `paths` list and includes the URL hash.
+fn build_match_result(routes: &js_sys::Array, location: &str, mode: RoutingMode) -> JsValue {
+    let (path, search, hash) = if mode == RoutingMode::Pages {
+        if !safe_pages_location(location) {
+            return JsValue::NULL;
+        }
+        split_page_location(location)
+    } else {
+        let (path, search) = split_location(location);
+        (path, search, "")
+    };
     for route in routes.iter() {
         let Some(route_obj) = route.dyn_ref::<js_sys::Object>() else {
             continue;
@@ -334,20 +423,42 @@ fn build_match_result(routes: &js_sys::Array, location: &str) -> JsValue {
             continue;
         };
 
+        // Named parameters and wildcards only exist for generated documents.
+        if mode == RoutingMode::Pages && !params.is_empty() {
+            let paths = get(route_obj, "paths");
+            let Some(paths) = paths.dyn_ref::<js_sys::Array>() else {
+                continue;
+            };
+            if !paths.includes(&JsValue::from_str(path), 0) {
+                continue;
+            }
+        }
+
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"route".into(), &route).ok();
         js_sys::Reflect::set(&result, &"path".into(), &JsValue::from_str(path)).ok();
         js_sys::Reflect::set(&result, &"params".into(), &map_to_object(&params)).ok();
         js_sys::Reflect::set(&result, &"query".into(), &map_to_object(&parse_query(search))).ok();
+        if mode == RoutingMode::Pages {
+            js_sys::Reflect::set(&result, &"hash".into(), &JsValue::from_str(hash)).ok();
+        }
         return result.into();
     }
     JsValue::NULL
 }
 
-fn render_matched_view(doc: &web_sys::Document, slot: &web_sys::Element, routes: &js_sys::Array, location: &str) {
+// --- Matching against a live route table -------------------------------------
+
+fn render_matched_view(
+    doc: &web_sys::Document,
+    slot: &web_sys::Element,
+    routes: &js_sys::Array,
+    location: &str,
+    mode: RoutingMode,
+) {
     crate::dom::clear_children(slot);
 
-    let matched = build_match_result(routes, location);
+    let matched = build_match_result(routes, location, mode);
     let Some(matched_obj) = matched.dyn_ref::<js_sys::Object>() else {
         return;
     };
@@ -364,6 +475,9 @@ fn render_matched_view(doc: &web_sys::Document, slot: &web_sys::Element, routes:
     js_sys::Reflect::set(&props, &"params".into(), &get(matched_obj, "params")).ok();
     js_sys::Reflect::set(&props, &"query".into(), &get(matched_obj, "query")).ok();
     js_sys::Reflect::set(&props, &"path".into(), &get(matched_obj, "path")).ok();
+    if mode == RoutingMode::Pages {
+        js_sys::Reflect::set(&props, &"hash".into(), &get(matched_obj, "hash")).ok();
+    }
 
     let _frame = crate::trace::push(crate::trace::function_name(&component));
     match component.call1(&JsValue::NULL, &props.into()) {
@@ -450,49 +564,61 @@ fn dispatch(routes: &js_sys::Array, request: JsValue) -> JsValue {
 
 /// Builds a router from a route table: `createRouter(routes, { mode })`.
 ///
-/// `routes` is an array of `{ path, component, GET, POST, PUT, DELETE, CUSTOM }`
-/// objects (every key but `path` optional). `options.mode` is `"hash"`
-/// (default) or `"history"`.
+/// `routes` is an array of `{ path, paths?, component?, GET?, POST?, PUT?, DELETE?, CUSTOM? }`
+/// objects. `options.mode` is `"hash"`
+/// (default), `"history"`, or `"pages"`. In `pages` mode a dynamic route
+/// must list its concrete generated URLs in `paths`, for example
+/// `{ path: "/blog/:slug", paths: ["/blog/hello"], component }`. A page
+/// URL `/a/b` maps to `a/b/index.html` in the app's output. `navigate()`
+/// accepts only a declared same-origin absolute path and performs a full
+/// document navigation; `{ replace: true }` replaces the current document
+/// history entry. Native anchors retain their default browser behavior.
 ///
 /// Returns a plain JS object:
 /// - `navigate(path, { replace? })` — updates the URL and the current match.
 /// - `back()` — `history.back()`.
-/// - `current()` — reactive getter: `{ route, path, params, query } | null`
-///   for right now; call it from inside an effect/attribute/`For` to
-///   subscribe to navigation.
+/// - `current()` returns `{ route, path, params, query, hash? } | null`.
+///   In `hash` and `history` it subscribes to in-document navigation. In
+///   `pages` it reads the document URL and includes the fragment in `hash`.
 /// - `match(path)` — same shape as `current()`, but for an arbitrary path
 ///   and without subscribing to anything.
 /// - `request(req)` — verb dispatch, see [`dispatch`].
-/// - `View` — a Chroma component: `e(router.View, {})` mounts the matched
-///   route's `component` and re-renders it whenever the location changes.
+/// - `View` mounts the matching component once per document in `pages` and
+///   follows in-document navigation in the other two modes.
 #[wasm_bindgen(js_name = createRouter)]
 pub fn create_router(routes: JsValue, options: JsValue) -> Result<JsValue, JsValue> {
     let routes: js_sys::Array = routes
         .dyn_into()
         .map_err(|_| JsValue::from_str("chroma: createRouter expects an array of routes"))?;
 
-    let mode = options
+    let mode = match options
         .dyn_ref::<js_sys::Object>()
         .and_then(|o| get(o, "mode").as_string())
-        .unwrap_or_else(|| "hash".to_owned());
+        .as_deref()
+    {
+        Some("pages") => RoutingMode::Pages,
+        Some("history") => RoutingMode::History,
+        _ => RoutingMode::Hash,
+    };
 
-    let location_id = signals::create_signal(JsValue::from_str(&current_location(&mode)));
-
-    if let Some(window) = web_sys::window() {
-        let sync_mode = mode.clone();
+    // Pages read the document URL directly. Only in-document routers need
+    // a location signal and a listener that updates it on browser navigation.
+    let location_id = (mode != RoutingMode::Pages)
+        .then(|| signals::create_signal(JsValue::from_str(&current_location(mode))));
+    if let (Some(window), Some(id)) = (web_sys::window(), location_id) {
         let listener: js_sys::Function = Closure::<dyn Fn()>::new(move || {
-            signals::write_signal(location_id, JsValue::from_str(&current_location(&sync_mode)));
+            signals::write_signal(id, JsValue::from_str(&current_location(mode)));
         })
         .into_js_value()
         .unchecked_into();
-        let event_name = if mode == "history" { "popstate" } else { "hashchange" };
+        let event_name = if mode == RoutingMode::History { "popstate" } else { "hashchange" };
         window.add_event_listener_with_callback(event_name, &listener).ok();
     }
 
     let router = js_sys::Object::new();
 
     {
-        let nav_mode = mode.clone();
+        let nav_routes = routes.clone();
         let navigate: js_sys::Function = Closure::<dyn Fn(JsValue, JsValue)>::new(move |path: JsValue, opts: JsValue| {
             let Some(path) = path.as_string() else {
                 crate::trace::log_error("chroma: router.navigate expects a string path");
@@ -502,8 +628,14 @@ pub fn create_router(routes: JsValue, options: JsValue) -> Result<JsValue, JsVal
                 .dyn_ref::<js_sys::Object>()
                 .map(|o| get(o, "replace").is_truthy())
                 .unwrap_or(false);
-            navigate_to(&nav_mode, &path, replace);
-            signals::write_signal(location_id, JsValue::from_str(&current_location(&nav_mode)));
+            if mode == RoutingMode::Pages && build_match_result(&nav_routes, &path, mode).is_null() {
+                crate::trace::log_error("chroma: pages navigation expects a declared same-origin absolute path");
+                return;
+            }
+            navigate_to(mode, &path, replace);
+            if let Some(id) = location_id {
+                signals::write_signal(id, JsValue::from_str(&current_location(mode)));
+            }
         })
         .into_js_value()
         .unchecked_into();
@@ -526,8 +658,11 @@ pub fn create_router(routes: JsValue, options: JsValue) -> Result<JsValue, JsVal
     {
         let current_routes = routes.clone();
         let current: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
-            let location = signals::read_signal(location_id);
-            build_match_result(&current_routes, &location.as_string().unwrap_or_default())
+            let location = match location_id {
+                Some(id) => signals::read_signal(id).as_string().unwrap_or_default(),
+                None => current_location(mode),
+            };
+            build_match_result(&current_routes, &location, mode)
         })
         .into_js_value()
         .unchecked_into();
@@ -537,7 +672,8 @@ pub fn create_router(routes: JsValue, options: JsValue) -> Result<JsValue, JsVal
     {
         let match_routes = routes.clone();
         let match_fn: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(move |path: JsValue| {
-            build_match_result(&match_routes, &path.as_string().unwrap_or_default())
+            let path = path.as_string().unwrap_or_default();
+            build_match_result(&match_routes, &path, mode)
         })
         .into_js_value()
         .unchecked_into();
@@ -562,13 +698,28 @@ pub fn create_router(routes: JsValue, options: JsValue) -> Result<JsValue, JsVal
             slot.set_attribute("style", "display: contents")?;
             root.append_child(&slot)?;
 
+                // Reading a signal while constructing a page should never cause
+                // the whole page to mount again when that signal changes.
+                let Some(id) = location_id else {
+                    signals::untracked(|| {
+                        render_matched_view(
+                            &doc,
+                            &slot,
+                            &view_routes,
+                            &current_location(mode),
+                            mode,
+                        );
+                    });
+                    return Ok(root.into());
+                };
+
             let bound_routes = view_routes.clone();
             let bound_slot = slot.clone();
             signals::create_binding(
                 Closure::<dyn Fn() -> JsValue>::new(move || {
-                    let location = signals::read_signal(location_id);
+                    let location = signals::read_signal(id);
                     if let Some(doc) = bound_slot.owner_document() {
-                        render_matched_view(&doc, &bound_slot, &bound_routes, &location.as_string().unwrap_or_default());
+                        render_matched_view(&doc, &bound_slot, &bound_routes, &location.as_string().unwrap_or_default(), mode);
                     }
                     JsValue::UNDEFINED
                 })
@@ -635,6 +786,41 @@ mod pure_tests {
     }
 
     #[test]
+    fn split_page_location_preserves_query_and_fragment_separately() {
+        assert_eq!(
+            split_page_location("/blog/hello?from=home#comments"),
+            ("/blog/hello", "from=home", "#comments")
+        );
+        assert_eq!(split_page_location("/docs#start"), ("/docs", "", "#start"));
+        assert_eq!(split_page_location("/"), ("/", "", ""));
+    }
+
+    #[test]
+    fn pages_paths_reject_noncanonical_destinations() {
+        for path in [
+            "//example.com/docs",
+            "https://example.com/docs",
+            "javascript:alert(1)",
+            "/a/../b",
+            "/a/%2e%2e/b",
+            "/a//b",
+            "/a/b/",
+            "/a/\tb",
+            "/a/%2f/b",
+            "/a/%5C/b",
+            "/a/%00/b",
+            "/a/%/b",
+            "/a/%1/b",
+            "/a/%1g/b",
+        ] {
+            assert!(!safe_pages_location(path), "{path}");
+        }
+        for path in ["/", "/docs", "/a/%20b", "/blog/hello?from=home#comments"] {
+            assert!(safe_pages_location(path), "{path}");
+        }
+    }
+
+    #[test]
     fn decode_component_leaves_a_trailing_incomplete_escape_untouched() {
         assert_eq!(decode_component("100%"), "100%");
         assert_eq!(decode_component("100%2"), "100%2");
@@ -685,6 +871,56 @@ mod wasm_tests {
         let result = dispatch(&routes, req.into());
         let obj: js_sys::Object = result.unchecked_into();
         assert_eq!(get(&obj, "status").as_f64(), Some(404.0));
+    }
+
+    #[wasm_bindgen_test]
+    fn pages_matching_skips_unlisted_dynamic_values_and_keeps_query_and_hash() {
+        let static_route = route("/docs");
+        let dynamic_route = route("/blog/:slug");
+        let later_static_route = route("/blog/other");
+        let paths = js_sys::Array::new();
+        paths.push(&JsValue::from_str("/blog/hello"));
+        js_sys::Reflect::set(&dynamic_route, &"paths".into(), &paths).unwrap();
+        let routes = js_sys::Array::of3(&static_route, &dynamic_route, &later_static_route);
+
+        let result: js_sys::Object = build_match_result(
+            &routes,
+            "/blog/hello?from=home#comments",
+            RoutingMode::Pages,
+        )
+        .unchecked_into();
+        let query: js_sys::Object = get(&result, "query").unchecked_into();
+        assert_eq!(get(&query, "from").as_string().as_deref(), Some("home"));
+        assert_eq!(
+            get(&result, "hash").as_string().as_deref(),
+            Some("#comments")
+        );
+
+        let result: js_sys::Object =
+            build_match_result(&routes, "/docs", RoutingMode::Pages).unchecked_into();
+        assert_eq!(get(&result, "hash").as_string().as_deref(), Some(""));
+
+        let result: js_sys::Object =
+            build_match_result(&routes, "/blog/other", RoutingMode::Pages).unchecked_into();
+        assert_eq!(
+            get(&get(&result, "route").unchecked_into(), "path")
+                .as_string()
+                .as_deref(),
+            Some("/blog/other")
+        );
+        assert!(build_match_result(&routes, "/blog/not-generated", RoutingMode::Pages).is_null());
+    }
+
+    #[wasm_bindgen_test]
+    fn classic_matching_preserves_the_legacy_hash_shape() {
+        let routes = js_sys::Array::of1(&route("/docs"));
+        let matched: js_sys::Object =
+            build_match_result(&routes, "/docs#start", RoutingMode::Hash).unchecked_into();
+        assert_eq!(
+            get(&matched, "path").as_string().as_deref(),
+            Some("/docs#start")
+        );
+        assert!(get(&matched, "hash").is_undefined());
     }
 
     #[wasm_bindgen_test]
@@ -758,9 +994,51 @@ mod wasm_tests {
         let current: js_sys::Function = get(&router, "current").unchecked_into();
         let matched: js_sys::Object = current.call0(&JsValue::NULL).unwrap().unchecked_into();
         assert_eq!(get(&matched, "path").as_string(), Some("/apps/5".into()));
+        assert!(get(&matched, "hash").is_undefined());
 
         let params: js_sys::Object = get(&matched, "params").unchecked_into();
         assert_eq!(get(&params, "id").as_string(), Some("5".into()));
+    }
+
+    #[wasm_bindgen_test]
+    fn history_mode_keeps_in_document_navigation_and_current_match() {
+        let window = web_sys::window().unwrap();
+        let location = window.location();
+        let original = format!(
+            "{}{}{}",
+            location.pathname().unwrap_or_default(),
+            location.search().unwrap_or_default(),
+            location.hash().unwrap_or_default()
+        );
+        let route_obj = route("/apps/:id");
+        let routes = js_sys::Array::of1(&route_obj);
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"mode".into(), &"history".into()).unwrap();
+        let router: js_sys::Object = create_router(routes.into(), options.into())
+            .unwrap()
+            .unchecked_into();
+
+        let navigate: js_sys::Function = get(&router, "navigate").unchecked_into();
+        navigate
+            .call1(&JsValue::NULL, &"/apps/6?tab=files".into())
+            .unwrap();
+        let current: js_sys::Function = get(&router, "current").unchecked_into();
+        let matched: js_sys::Object = current.call0(&JsValue::NULL).unwrap().unchecked_into();
+        assert_eq!(
+            get(&matched, "path").as_string().as_deref(),
+            Some("/apps/6")
+        );
+        assert!(get(&matched, "hash").is_undefined());
+        let params: js_sys::Object = get(&matched, "params").unchecked_into();
+        assert_eq!(get(&params, "id").as_string().as_deref(), Some("6"));
+        let query: js_sys::Object = get(&matched, "query").unchecked_into();
+        assert_eq!(get(&query, "tab").as_string().as_deref(), Some("files"));
+
+        window
+            .history()
+            .unwrap()
+            .replace_state_with_url(&JsValue::NULL, "", Some(&original))
+            .unwrap();
     }
 
     #[test]
