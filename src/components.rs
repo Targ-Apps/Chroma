@@ -82,6 +82,7 @@ fn keyed_item_key(
 struct KeyedItem {
     key: Option<JsValue>,
     wrapper: web_sys::Element,
+    owner: signals::OwnerId,
 }
 
 fn same_key(left: &JsValue, right: &JsValue) -> bool {
@@ -110,25 +111,34 @@ pub fn show(props: JsValue) -> Result<JsValue, JsValue> {
     let fallback_slot = doc.create_element("div")?;
     let content_slot = doc.create_element("div")?;
 
-    if let Some(fallback_fn) = prop_fn(props, "fallback") {
-        let node = signals::untracked(|| fallback_fn.call0(&JsValue::NULL))?;
-        append_child_value(&doc, &fallback_slot, &node)?;
-    }
+    let owner = signals::create_owner();
+    let mounted = signals::with_owner(owner, || -> Result<(), JsValue> {
+        if let Some(fallback_fn) = prop_fn(props, "fallback") {
+            let node = signals::untracked(|| fallback_fn.call0(&JsValue::NULL))?;
+            append_child_value(&doc, &fallback_slot, &node)?;
+        }
 
-    let children = js_sys::Reflect::get(props, &"children".into()).unwrap_or(JsValue::UNDEFINED);
-    if let Some(child_fn) = children.dyn_ref::<js_sys::Function>() {
-        let node = signals::untracked(|| child_fn.call0(&JsValue::NULL))?;
-        append_child_value(&doc, &content_slot, &node)?;
-    } else {
-        append_child_value(&doc, &content_slot, &children)?;
-    }
+        let children =
+            js_sys::Reflect::get(props, &"children".into()).unwrap_or(JsValue::UNDEFINED);
+        if let Some(child_fn) = children.dyn_ref::<js_sys::Function>() {
+            let node = signals::untracked(|| child_fn.call0(&JsValue::NULL))?;
+            append_child_value(&doc, &content_slot, &node)?;
+        } else {
+            append_child_value(&doc, &content_slot, &children)?;
+        }
 
-    root.append_child(&fallback_slot)?;
-    root.append_child(&content_slot)?;
+        root.append_child(&fallback_slot)?;
+        root.append_child(&content_slot)?;
+        Ok(())
+    });
+    if let Err(err) = mounted {
+        signals::dispose_owner(owner);
+        return Err(err);
+    }
 
     let content = content_slot.clone();
     let fallback = fallback_slot.clone();
-    signals::create_binding(
+    signals::with_owner(owner, || signals::create_binding(
         Closure::<dyn Fn() -> JsValue>::new(move || {
             let show = js_truthy(&when_fn.call0(&JsValue::NULL).unwrap_or(JsValue::UNDEFINED));
             let (content_style, fallback_style) = if show {
@@ -143,9 +153,45 @@ pub fn show(props: JsValue) -> Result<JsValue, JsValue> {
         .into_js_value()
         .unchecked_into(),
         BindingTarget::Effect,
-    );
+    ));
 
     Ok(root.into())
+}
+
+/// Rendering and appending share one scope. Appending a returned getter
+/// (even inside an array) creates its own dynamic-child binding.
+fn mount_for_item(
+    doc: &web_sys::Document,
+    parent: &web_sys::Element,
+    render: &js_sys::Function,
+    item: &JsValue,
+    index: usize,
+) -> Option<signals::OwnerId> {
+    let owner = signals::create_owner();
+    let mounted = signals::with_owner(owner, || {
+        let node = match render.call1(&JsValue::NULL, item) {
+            Ok(node) => node,
+            Err(err) => {
+                let debug = js_sys::Reflect::get(&js_sys::global(), &"__CHROMA_DEBUG__".into())
+                    .ok()
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                let message = for_item_error_message(index, item, debug);
+                crate::trace::log_error_with(&message, &err);
+                return false;
+            }
+        };
+        if let Err(err) = append_child_value(doc, parent, &node) {
+            crate::trace::log_error_with("chroma: error appending a For item:", &err);
+            return false;
+        }
+        true
+    });
+    if !mounted {
+        signals::dispose_owner(owner);
+        return None;
+    }
+    Some(owner)
 }
 
 /// Reactive list: `e(For, { each: getter, key?: field | (item) => key, children: (item) => node })`.
@@ -177,15 +223,17 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
     let key_prop = js_sys::Reflect::get(props, &"key".into()).unwrap_or(JsValue::UNDEFINED);
     let keyed = !key_prop.is_undefined();
     let previous = RefCell::new(Vec::<KeyedItem>::new());
+    let previous_unkeyed = RefCell::new(Vec::<signals::OwnerId>::new());
+    let owner = signals::create_owner();
 
     let slot = container.clone();
-    signals::create_binding(
+    signals::with_owner(owner, || signals::create_binding(
         Closure::<dyn Fn() -> JsValue>::new(move || {
             let items = each_fn.call0(&JsValue::NULL).unwrap_or(JsValue::UNDEFINED);
             signals::untracked(|| {
                 if let Some(arr) = items.dyn_ref::<js_sys::Array>() {
                     if keyed {
-                        let old_items = std::mem::take(&mut *previous.borrow_mut());
+                        let old_items = previous.take();
                         let mut used = vec![false; old_items.len()];
                         let mut next_items = Vec::with_capacity(arr.length() as usize);
 
@@ -205,9 +253,9 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                                 })
                             });
 
-                            let wrapper = if let Some(old_index) = old_index {
+                            let (wrapper, item_owner) = if let Some(old_index) = old_index {
                                 used[old_index] = true;
-                                old_items[old_index].wrapper.clone()
+                                (old_items[old_index].wrapper.clone(), old_items[old_index].owner)
                             } else {
                                 let wrapper = match doc.create_element("span") {
                                     Ok(wrapper) => wrapper,
@@ -216,36 +264,19 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                                         continue;
                                     }
                                 };
-                                if let Err(err) = wrapper.set_attribute("style", "display: contents") {
-                                    crate::trace::log_error_with("chroma: error preparing a For item:", &err);
+                                wrapper.set_attribute("style", "display: contents").ok();
+                                let Some(item_owner) = mount_for_item(&doc, &wrapper, &render_fn, &item, index) else {
                                     continue;
-                                }
-                                match render_fn.call1(&JsValue::NULL, &item) {
-                                    Ok(node) => {
-                                        if let Err(err) = append_child_value(&doc, &wrapper, &node) {
-                                            crate::trace::log_error_with("chroma: error appending a For item:", &err);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let debug = js_sys::Reflect::get(
-                                            &js_sys::global(),
-                                            &"__CHROMA_DEBUG__".into(),
-                                        )
-                                        .ok()
-                                        .and_then(|value| value.as_bool())
-                                        .unwrap_or(false);
-                                        let message = for_item_error_message(index, &item, debug);
-                                        crate::trace::log_error_with(&message, &err);
-                                    }
-                                }
-                                wrapper
+                                };
+                                (wrapper, item_owner)
                             };
-                            next_items.push(KeyedItem { key, wrapper });
+                            next_items.push(KeyedItem { key, wrapper, owner: item_owner });
                         }
 
                         for (index, old) in old_items.iter().enumerate() {
                             if !used[index] {
                                 slot.remove_child(&old.wrapper).ok();
+                                signals::dispose_owner(old.owner);
                             }
                         }
                         let mut anchor: Option<web_sys::Node> = None;
@@ -271,33 +302,28 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                         }
                         *previous.borrow_mut() = next_items;
                     } else {
+                        for item_owner in previous_unkeyed.take() {
+                            signals::dispose_owner(item_owner);
+                        }
                         clear_children(&slot);
+                        let mut owners = Vec::with_capacity(arr.length() as usize);
                         for (index, item) in arr.iter().enumerate() {
-                            match render_fn.call1(&JsValue::NULL, &item) {
-                                Ok(node) => {
-                                    if let Err(err) = append_child_value(&doc, &slot, &node) {
-                                        crate::trace::log_error_with("chroma: error appending a For item:", &err);
-                                    }
-                                }
-                                Err(err) => {
-                                    let debug = js_sys::Reflect::get(
-                                        &js_sys::global(),
-                                        &"__CHROMA_DEBUG__".into(),
-                                    )
-                                    .ok()
-                                    .and_then(|value| value.as_bool())
-                                    .unwrap_or(false);
-                                    let message = for_item_error_message(index, &item, debug);
-                                    crate::trace::log_error_with(&message, &err);
-                                }
+                            if let Some(owner) = mount_for_item(&doc, &slot, &render_fn, &item, index) {
+                                owners.push(owner);
                             }
                         }
+                        *previous_unkeyed.borrow_mut() = owners;
                     }
                 } else if keyed {
                     clear_children(&slot);
-                    previous.borrow_mut().clear();
+                    for old in previous.take() {
+                        signals::dispose_owner(old.owner);
+                    }
                 } else {
                     clear_children(&slot);
+                    for item_owner in previous_unkeyed.take() {
+                        signals::dispose_owner(item_owner);
+                    }
                 }
             });
             JsValue::UNDEFINED
@@ -305,7 +331,7 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
         .into_js_value()
         .unchecked_into(),
         BindingTarget::Effect,
-    );
+    ));
 
     Ok(container.into())
 }
@@ -435,6 +461,250 @@ mod tests {
             js_sys::Array::of3(&"a".into(), &"b".into(), &"c".into()).into(),
         );
         assert_eq!(root.text_content().as_deref(), Some("[a][b][c]"));
+    }
+
+    #[wasm_bindgen_test]
+    fn emptying_lists_repeatedly_releases_returned_reactive_children() {
+        for keyed in [false, true] {
+            let before = signals::live_scope_counts();
+            let parent = signals::create_owner();
+            let items = create_signal(js_sys::Array::new().into());
+            let value = create_signal("visible".into());
+            let props = js_sys::Object::new();
+            js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+            if keyed {
+                js_sys::Reflect::set(&props, &"key".into(), &"id".into()).unwrap();
+            }
+            // A returned getter becomes a binding inside append_child_value,
+            // after the render function itself has already returned.
+            let render =
+                Closure::<dyn Fn(JsValue) -> JsValue>::new(move |_| getter_over(value).into());
+            js_sys::Reflect::set(&props, &"children".into(), render.as_ref()).unwrap();
+            let root: web_sys::Element =
+                signals::with_owner(parent, || for_each(props.into()).unwrap().unchecked_into());
+            let empty = signals::live_scope_counts();
+            for _ in 0..24 {
+                write_signal(
+                    items,
+                    js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into(),
+                );
+                assert_eq!(root.text_content().as_deref(), Some("visiblevisible"));
+                assert_eq!(signals::live_scope_counts(), (empty.0 + 2, empty.1 + 2));
+                write_signal(items, js_sys::Array::new().into());
+                assert_eq!(signals::live_scope_counts(), empty);
+                assert_eq!(root.text_content().as_deref(), Some(""));
+            }
+            signals::dispose_owner(parent);
+            assert_eq!(signals::live_scope_counts(), before);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct EffectCounts {
+        runs: std::rc::Rc<std::cell::Cell<u32>>,
+        cleanups: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl EffectCounts {
+        fn track(&self, value: crate::graph::SignalId) {
+            let counts = self.clone();
+            let expr = Closure::<dyn Fn() -> JsValue>::new(move || {
+                read_signal(value);
+                counts.runs.set(counts.runs.get() + 1);
+                let cleanups = counts.cleanups.clone();
+                Closure::once_into_js(move || cleanups.set(cleanups.get() + 1))
+            });
+            signals::create_binding(expr.into_js_value().unchecked_into(), BindingTarget::Effect);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_disposes_unkeyed_item_bindings_when_rebuilding_and_emptying() {
+        let items = create_signal(js_sys::Array::of2(&"a".into(), &"b".into()).into());
+        let value = create_signal(JsValue::from_f64(0.0));
+        let counts = EffectCounts::default();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+
+        let observed = counts.clone();
+        let render: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(move |_| {
+            observed.track(value);
+            document().unwrap().create_text_node("item").into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+
+        let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+        assert_eq!(counts.runs.get(), 2);
+        write_signal(value, JsValue::from_f64(1.0));
+        assert_eq!(counts.runs.get(), 4);
+        assert_eq!(counts.cleanups.get(), 2);
+
+        write_signal(items, js_sys::Array::of1(&"a".into()).into());
+        assert_eq!(counts.cleanups.get(), 4);
+        assert_eq!(counts.runs.get(), 5);
+        write_signal(value, JsValue::from_f64(2.0));
+        assert_eq!(counts.runs.get(), 6);
+        assert_eq!(counts.cleanups.get(), 5);
+
+        write_signal(items, js_sys::Array::new().into());
+        assert_eq!(counts.cleanups.get(), 6);
+        write_signal(value, JsValue::from_f64(3.0));
+        assert_eq!(counts.runs.get(), 6);
+        assert_eq!(root.text_content().as_deref(), Some(""));
+
+        write_signal(items, js_sys::Array::of2(&"c".into(), &"d".into()).into());
+        assert_eq!(counts.runs.get(), 8);
+        write_signal(value, JsValue::from_f64(4.0));
+        assert_eq!(counts.runs.get(), 10);
+    }
+
+    #[wasm_bindgen_test]
+    fn keyed_for_preserves_item_binding_owners_when_reordering() {
+        let items = create_signal(js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into());
+        let value = create_signal(JsValue::from_f64(0.0));
+        let counts = EffectCounts::default();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        js_sys::Reflect::set(&props, &"key".into(), &"id".into()).unwrap();
+
+        let observed = counts.clone();
+        let render: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(move |item| {
+            observed.track(value);
+            let id = js_sys::Reflect::get(&item, &"id".into()).unwrap();
+            let node = document().unwrap().create_element("input").unwrap();
+            node.set_attribute("data-id", &id.as_string().unwrap())
+                .unwrap();
+            node.into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+
+        let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+        let initial = input_nodes(&root);
+        assert_eq!(counts.runs.get(), 2);
+        write_signal(
+            items,
+            js_sys::Array::of2(&keyed_item("b"), &keyed_item("a")).into(),
+        );
+        let reordered = input_nodes(&root);
+        assert!(reordered[0].is_same_node(Some(&initial[1])));
+        assert!(reordered[1].is_same_node(Some(&initial[0])));
+        assert_eq!(counts.runs.get(), 2);
+        assert_eq!(counts.cleanups.get(), 0);
+
+        write_signal(value, JsValue::from_f64(1.0));
+        assert_eq!(counts.runs.get(), 4);
+        assert_eq!(counts.cleanups.get(), 2);
+        write_signal(items, js_sys::Array::of1(&keyed_item("a")).into());
+        assert_eq!(counts.cleanups.get(), 3);
+        write_signal(value, JsValue::from_f64(2.0));
+        assert_eq!(counts.runs.get(), 5);
+        assert_eq!(counts.cleanups.get(), 4);
+    }
+
+    #[wasm_bindgen_test]
+    fn disposing_a_for_item_disposes_show_bindings_without_unmounting_on_toggle() {
+        let items = create_signal(js_sys::Array::of1(&"item".into()).into());
+        let when = create_signal(JsValue::TRUE);
+        let value = create_signal(JsValue::from_f64(0.0));
+        let counts = EffectCounts::default();
+
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        let observed = counts.clone();
+        let render: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(move |_| {
+            let show_props = js_sys::Object::new();
+            js_sys::Reflect::set(&show_props, &"when".into(), &getter_over(when)).unwrap();
+
+            for (prop, text) in [("fallback", "fallback"), ("children", "content")] {
+                let counts = observed.clone();
+                let branch = Closure::<dyn Fn() -> JsValue>::new(move || {
+                    counts.track(value);
+                    document().unwrap().create_text_node(text).into()
+                });
+                js_sys::Reflect::set(&show_props, &prop.into(), &branch.into_js_value()).unwrap();
+            }
+            show(show_props.into()).unwrap()
+        })
+        .into_js_value()
+        .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+
+        for_each(props.into()).unwrap();
+        assert_eq!(counts.runs.get(), 2);
+        write_signal(when, JsValue::FALSE);
+        assert_eq!(counts.cleanups.get(), 0);
+        write_signal(value, JsValue::from_f64(1.0));
+        assert_eq!(counts.runs.get(), 4);
+        assert_eq!(counts.cleanups.get(), 2);
+
+        write_signal(items, js_sys::Array::new().into());
+        assert_eq!(counts.cleanups.get(), 4);
+        write_signal(value, JsValue::from_f64(2.0));
+        assert_eq!(counts.runs.get(), 4);
+    }
+
+    #[wasm_bindgen_test]
+    fn nested_for_created_by_show_keeps_updated_rows_under_the_outer_owner() {
+        let outer_items = create_signal(js_sys::Array::of1(&"outer".into()).into());
+        let inner_items = create_signal(js_sys::Array::of1(&"first".into()).into());
+        let value = create_signal(JsValue::from_f64(0.0));
+        let counts = EffectCounts::default();
+        let outer_props = js_sys::Object::new();
+        js_sys::Reflect::set(&outer_props, &"each".into(), &getter_over(outer_items)).unwrap();
+
+        let observed = counts.clone();
+        let outer_render: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(move |_| {
+                let show_props = js_sys::Object::new();
+                js_sys::Reflect::set(
+                    &show_props,
+                    &"when".into(),
+                    &Closure::<dyn Fn() -> JsValue>::new(|| JsValue::TRUE).into_js_value(),
+                )
+                .unwrap();
+
+                let nested = observed.clone();
+                let child: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+                    let inner_props = js_sys::Object::new();
+                    js_sys::Reflect::set(&inner_props, &"each".into(), &getter_over(inner_items))
+                        .unwrap();
+                    let row_effects = nested.clone();
+                    let row: js_sys::Function =
+                        Closure::<dyn Fn(JsValue) -> JsValue>::new(move |_| {
+                            row_effects.track(value);
+                            document().unwrap().create_text_node("row").into()
+                        })
+                        .into_js_value()
+                        .unchecked_into();
+                    js_sys::Reflect::set(&inner_props, &"children".into(), &row).unwrap();
+                    for_each(inner_props.into()).unwrap()
+                })
+                .into_js_value()
+                .unchecked_into();
+                js_sys::Reflect::set(&show_props, &"children".into(), &child).unwrap();
+                show(show_props.into()).unwrap()
+            })
+            .into_js_value()
+            .unchecked_into();
+        js_sys::Reflect::set(&outer_props, &"children".into(), &outer_render).unwrap();
+
+        let _root = for_each(outer_props.into()).unwrap();
+        assert_eq!(counts.runs.get(), 1);
+        write_signal(
+            inner_items,
+            js_sys::Array::of2(&"second".into(), &"third".into()).into(),
+        );
+        assert_eq!(counts.runs.get(), 3);
+        assert_eq!(counts.cleanups.get(), 1);
+
+        write_signal(outer_items, js_sys::Array::new().into());
+        assert_eq!(counts.cleanups.get(), 3);
+        write_signal(value, JsValue::from_f64(1.0));
+        assert_eq!(counts.runs.get(), 3);
     }
 
     #[wasm_bindgen_test]

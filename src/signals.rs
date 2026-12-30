@@ -5,10 +5,14 @@
 //! (a binding expression may read or write signals).
 
 use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 
 use wasm_bindgen::prelude::*;
 
 use crate::graph::{BindingId, DepGraph, SignalId, UNTRACKED};
+
+pub type OwnerId = usize;
+const DISPOSED_OWNER: OwnerId = OwnerId::MAX;
 
 /// What a binding does with the result of its expression.
 #[derive(Clone)]
@@ -31,23 +35,40 @@ struct Binding {
     expr: js_sys::Function,
     target: BindingTarget,
     cleanup: Option<js_sys::Function>,
-    #[cfg(feature = "perf-active" )]
-    active: bool,
+    owner: Option<OwnerId>,
+}
+
+#[derive(Default)]
+struct Owner {
+    parent: Option<OwnerId>,
+    bindings: Vec<BindingId>,
+    children: BTreeSet<OwnerId>,
 }
 
 #[derive(Default)]
 struct Runtime {
     graph: DepGraph,
     values: Vec<JsValue>,
-    bindings: Vec<Binding>,
+    bindings: HashMap<BindingId, Binding>,
+    owners: HashMap<OwnerId, Owner>,
+    current_owner: Option<OwnerId>,
+    next_owner: OwnerId,
     /// Per context: stack of active provider values.
     contexts: Vec<Vec<JsValue>>,
     /// Pending layout effects: fired once mounting finishes.
-    layout_queue: Vec<js_sys::Function>,
+    layout_queue: Vec<(js_sys::Function, Option<OwnerId>)>,
 }
 
 thread_local! {
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
+}
+
+#[cfg(test)]
+pub(crate) fn live_scope_counts() -> (usize, usize) {
+    RUNTIME.with(|rt| {
+        let rt = rt.borrow();
+        (rt.owners.len(), rt.bindings.len())
+    })
 }
 
 pub fn create_signal(initial: JsValue) -> SignalId {
@@ -56,6 +77,94 @@ pub fn create_signal(initial: JsValue) -> SignalId {
         rt.values.push(initial);
         rt.graph.add_signal()
     })
+}
+
+impl Runtime {
+    fn owner_is_live(&self) -> bool {
+        self.current_owner
+            .is_none_or(|owner| self.owners.contains_key(&owner))
+    }
+}
+
+/// Creates a child scope under the currently active owner, if any.
+pub fn create_owner() -> OwnerId {
+    RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        let parent = rt.current_owner;
+        if !rt.owner_is_live() {
+            return DISPOSED_OWNER;
+        }
+        let owner = rt.next_owner;
+        rt.next_owner += 1;
+        rt.owners.insert(
+            owner,
+            Owner {
+                parent,
+                ..Owner::default()
+            },
+        );
+        if let Some(parent) = parent.and_then(|id| rt.owners.get_mut(&id)) {
+            parent.children.insert(owner);
+        }
+        owner
+    })
+}
+
+/// Runs a callback with `owner` as the active scope for bindings it creates.
+pub fn with_owner<T>(owner: OwnerId, f: impl FnOnce() -> T) -> T {
+    with_owner_scope(Some(owner), f)
+}
+
+fn with_owner_scope<T>(owner: Option<OwnerId>, f: impl FnOnce() -> T) -> T {
+    let previous = RUNTIME.with(|rt| std::mem::replace(&mut rt.borrow_mut().current_owner, owner));
+    let result = f();
+    RUNTIME.with(|rt| rt.borrow_mut().current_owner = previous);
+    result
+}
+
+fn run_cleanup(cleanup: js_sys::Function) {
+    if let Err(err) = untracked(|| cleanup.call0(&JsValue::NULL)) {
+        crate::trace::log_error_with("chroma: error in effect cleanup:", &err);
+    }
+}
+
+/// Disposes the owner and every nested owner. Bindings are detached before
+/// effect cleanups run, so writes from a cleanup cannot revive the subtree.
+pub fn dispose_owner(owner: OwnerId) {
+    let cleanups = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        let mut pending = vec![owner];
+        let mut cleanups = Vec::new();
+        while let Some(owner_id) = pending.pop() {
+            let Some(scope) = rt.owners.remove(&owner_id) else {
+                continue;
+            };
+            pending.extend(scope.children);
+            if let Some(parent_id) = scope.parent
+                && let Some(parent) = rt.owners.get_mut(&parent_id)
+            {
+                parent.children.remove(&owner_id);
+            }
+            for binding_id in scope.bindings {
+                if let Some(binding) = rt.bindings.remove(&binding_id) {
+                    rt.graph.dispose_binding(binding_id);
+                    if let Some(cleanup) = binding.cleanup {
+                        cleanups.push((binding.owner, cleanup));
+                    }
+                }
+            }
+        }
+        let Runtime {
+            owners,
+            layout_queue,
+            ..
+        } = &mut *rt;
+        layout_queue.retain(|(_, owner)| owner.is_none_or(|id| owners.contains_key(&id)));
+        cleanups
+    });
+    for (owner, cleanup) in cleanups {
+        with_owner_scope(owner, || run_cleanup(cleanup));
+    }
 }
 
 /// Reads the current value and, if a binding is being evaluated, registers the dependency.
@@ -111,16 +220,30 @@ pub fn write_signal(id: SignalId, value: JsValue) {
 pub fn create_binding(expr: js_sys::Function, target: BindingTarget) {
     let id = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
-        rt.bindings.push(Binding {
-            expr,
-            target,
-            cleanup: None,
-            #[cfg(feature = "perf-active" )]
-            active: false,
-        });
-        rt.graph.add_binding()
+        // A cleanup or an in-flight callback can still hold a disposed scope.
+        // Never let a new binding escape from it into the root scope.
+        if !rt.owner_is_live() {
+            return None;
+        }
+        let owner = rt.current_owner;
+        let id = rt.graph.add_binding();
+        rt.bindings.insert(
+            id,
+            Binding {
+                expr,
+                target,
+                cleanup: None,
+                owner,
+            },
+        );
+        if let Some(scope) = owner.and_then(|owner| rt.owners.get_mut(&owner)) {
+            scope.bindings.push(id);
+        }
+        Some(id)
     });
-    run_binding(id);
+    if let Some(id) = id {
+        run_binding(id);
+    }
 }
 
 fn run_binding(id: BindingId) {
@@ -134,20 +257,26 @@ fn run_binding(id: BindingId) {
     // it again, and so on: unbounded Rust-side recursion ending in a stack
     // overflow that surfaces in the browser as an opaque wasm "unreachable"
     // trap, with no indication of which component or binding caused it.
-    // Detecting the binding is already on the tracking stack turns that
-    // crash into a single, traceable diagnostic instead.
-    #[cfg(feature = "perf-active")]
-    let reentrant = RUNTIME.with(|rt| {
+    // Detach the previous dependencies before running cleanup. Reads by the
+    // cleanup stay untracked, and a write cannot re-enter its own binding.
+    let state = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
-        rt.bindings.get_mut(id).map(|b| {
-            let was_active = b.active;
-            b.active = true;
-            was_active
-        }).unwrap_or(false)
+        if rt.graph.is_evaluating(id) {
+            return Err(());
+        }
+        let Some(binding) = rt.bindings.get_mut(&id) else {
+            return Ok(None); // a stale subscriber snapshot
+        };
+        let state = (
+            binding.expr.clone(),
+            binding.target.clone(),
+            binding.cleanup.take(),
+            binding.owner,
+        );
+        rt.graph.begin_tracking(id);
+        Ok(Some(state))
     });
-    #[cfg(not(feature = "perf-active"))]
-    let reentrant = RUNTIME.with(|rt| rt.borrow().graph.is_evaluating(id));
-    if reentrant {
+    let Ok(state) = state else {
         crate::trace::log_error(&format!(
             "chroma: update loop — binding #{id} wrote to a signal it depends on while still \
              evaluating, re-triggering itself before finishing. Skipped the re-entrant run to \
@@ -156,40 +285,31 @@ fn run_binding(id: BindingId) {
              as a dependency — calling it to \"read\" it actually runs its body)."
         ));
         return;
-    }
-
-    let Some((expr, target, cleanup)) = RUNTIME.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.bindings
-            .get_mut(id)
-            .map(|b| (b.expr.clone(), b.target.clone(), b.cleanup.take()))
-    }) else {
+    };
+    let Some((expr, target, cleanup, owner)) = state else {
         return;
     };
 
-    // Cleanup of the previous effect, outside any tracking scope.
-    if let Some(cleanup) = cleanup
-        && let Err(err) = untracked(|| cleanup.call0(&JsValue::NULL))
-    {
-        crate::trace::log_error_with("chroma: error in effect cleanup:", &err);
-    }
-
-    // Evaluate the JS expression with the tracking scope open: every getter
-    // called inside registers its dependency.
-    RUNTIME.with(|rt| rt.borrow_mut().graph.begin_tracking(id));
-    let result = expr.call0(&JsValue::NULL);
-    RUNTIME.with(|rt| rt.borrow_mut().graph.end_tracking());
-
-    match result {
-        Ok(value) => apply_result(id, &target, value),
-        Err(err) => {
-            crate::trace::log_error_with("chroma: error evaluating a binding:", &err);
+    with_owner_scope(owner, || {
+        if let Some(cleanup) = cleanup {
+            run_cleanup(cleanup);
+            if !RUNTIME.with(|rt| rt.borrow().bindings.contains_key(&id)) {
+                return;
+            }
         }
-    }
-    #[cfg(feature = "perf-active")]
-    RUNTIME.with(|rt| {
-        if let Some(binding) = rt.borrow_mut().bindings.get_mut(id) { binding.active = false; }
+        match expr.call0(&JsValue::NULL) {
+            Ok(value) if RUNTIME.with(|rt| rt.borrow().bindings.contains_key(&id)) => {
+                untracked(|| apply_result(id, &target, value));
+            }
+            Ok(value) if matches!(target, BindingTarget::Effect) && value.is_function() => {
+                // The effect disposed its own owner before returning a cleanup.
+                run_cleanup(value.unchecked_into());
+            }
+            Ok(_) => {}
+            Err(err) => crate::trace::log_error_with("chroma: error evaluating a binding:", &err),
+        }
     });
+    RUNTIME.with(|rt| rt.borrow_mut().graph.end_tracking());
 }
 
 fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
@@ -208,7 +328,7 @@ fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
         BindingTarget::Effect => {
             if value.is_function() {
                 RUNTIME.with(|rt| {
-                    if let Some(binding) = rt.borrow_mut().bindings.get_mut(id) {
+                    if let Some(binding) = rt.borrow_mut().bindings.get_mut(&id) {
                         binding.cleanup = Some(value.unchecked_into());
                     }
                 });
@@ -223,9 +343,22 @@ fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
     }
 }
 
+/// Capture the owner now, before the microtask runs outside the render scope.
+/// If the item has already been removed, create_binding skips the callback.
+pub(crate) fn deferred_effect(expr: js_sys::Function) -> impl FnOnce() {
+    let owner = RUNTIME.with(|rt| rt.borrow().current_owner);
+    move || with_owner_scope(owner, || create_binding(expr, BindingTarget::Effect))
+}
+
 /// Queues a layout effect; it will run once `render` finishes mounting.
 pub fn queue_layout_effect(expr: js_sys::Function) {
-    RUNTIME.with(|rt| rt.borrow_mut().layout_queue.push(expr));
+    RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        if rt.owner_is_live() {
+            let owner = rt.current_owner;
+            rt.layout_queue.push((expr, owner));
+        }
+    });
 }
 
 /// Fires the pending layout effects (with the DOM already mounted). The loop
@@ -236,8 +369,9 @@ pub fn flush_layout_effects() {
         if pending.is_empty() {
             return;
         }
-        for expr in pending {
-            create_binding(expr, BindingTarget::Effect);
+        for (expr, owner) in pending {
+            // A previous effect can dispose a later entry in this snapshot.
+            with_owner_scope(owner, || create_binding(expr, BindingTarget::Effect));
         }
     }
 }
@@ -444,6 +578,170 @@ mod tests {
 
         write_signal(id, JsValue::from_f64(2.0));
         assert_eq!(cleanups.get(), 2);
+    }
+
+    #[wasm_bindgen_test]
+    fn disposing_owner_runs_cleanup_and_detaches_its_bindings() {
+        let id = create_signal(JsValue::from_f64(0.0));
+        let owner = create_owner();
+        let runs = Rc::new(Cell::new(0));
+        let cleanups = Rc::new(Cell::new(0));
+        let run_count = runs.clone();
+        let cleanup_count = cleanups.clone();
+        let expr: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            read_signal(id);
+            run_count.set(run_count.get() + 1);
+            let cleanup_count = cleanup_count.clone();
+            Closure::once_into_js(move || cleanup_count.set(cleanup_count.get() + 1))
+        })
+        .into_js_value()
+        .unchecked_into();
+        with_owner(owner, || create_binding(expr, BindingTarget::Effect));
+
+        write_signal(id, JsValue::from_f64(1.0));
+        assert_eq!(runs.get(), 2);
+        assert_eq!(cleanups.get(), 1);
+        dispose_owner(owner);
+        assert_eq!(cleanups.get(), 2);
+
+        write_signal(id, JsValue::from_f64(2.0));
+        assert_eq!(runs.get(), 2);
+        assert_eq!(cleanups.get(), 2);
+    }
+
+    #[wasm_bindgen_test]
+    fn an_effect_disposed_during_evaluation_cannot_register_orphaned_bindings() {
+        let before = live_scope_counts();
+        let owner = create_owner();
+        let source = create_signal(JsValue::from_f64(0.0));
+        let runs = Rc::new(Cell::new(0));
+        let cleanups = Rc::new(Cell::new(0));
+        let observed = runs.clone();
+        let cleaned = cleanups.clone();
+        let effect = Closure::<dyn Fn() -> JsValue>::new(move || {
+            dispose_owner(owner);
+            let cleaned = cleaned.clone();
+            let observed = observed.clone();
+            Closure::once_into_js(move || {
+                cleaned.set(cleaned.get() + 1);
+                create_binding(
+                    counting_binding(observed.clone(), source),
+                    BindingTarget::Effect,
+                );
+                queue_layout_effect(counting_binding(observed, source));
+            })
+        });
+        with_owner(owner, || {
+            create_binding(
+                effect.into_js_value().unchecked_into(),
+                BindingTarget::Effect,
+            );
+        });
+        flush_layout_effects();
+        write_signal(source, JsValue::from_f64(1.0));
+        assert_eq!(cleanups.get(), 1);
+        assert_eq!(runs.get(), 0);
+        assert_eq!(live_scope_counts(), before);
+    }
+
+    #[wasm_bindgen_test]
+    fn cleanup_write_does_not_reenter_the_binding_being_disposed() {
+        let id = create_signal(JsValue::from_f64(0.0));
+        let runs = Rc::new(Cell::new(0));
+        let run_count = runs.clone();
+        let expr: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            read_signal(id);
+            run_count.set(run_count.get() + 1);
+            Closure::once_into_js(move || write_signal(id, JsValue::from_f64(2.0)))
+        })
+        .into_js_value()
+        .unchecked_into();
+        create_binding(expr, BindingTarget::Effect);
+
+        write_signal(id, JsValue::from_f64(1.0));
+        assert_eq!(peek_signal(id).as_f64(), Some(2.0));
+        assert_eq!(runs.get(), 2);
+    }
+
+    #[wasm_bindgen_test]
+    fn owner_disposal_skips_a_binding_from_an_in_flight_signal_snapshot() {
+        let id = create_signal(JsValue::from_f64(0.0));
+        let killer_owner = create_owner();
+        let victim_owner = create_owner();
+        let victim_runs = Rc::new(Cell::new(0));
+        let victim_cleanups = Rc::new(Cell::new(0));
+        let victim_run_count = victim_runs.clone();
+        let victim_cleanup_count = victim_cleanups.clone();
+        let killer: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            if read_signal(id).as_f64().unwrap_or(0.0) > 0.0 {
+                dispose_owner(victim_owner);
+            }
+            JsValue::UNDEFINED
+        })
+        .into_js_value()
+        .unchecked_into();
+        with_owner(killer_owner, || {
+            create_binding(killer, BindingTarget::Effect)
+        });
+
+        let victim: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            read_signal(id);
+            victim_run_count.set(victim_run_count.get() + 1);
+            let cleanup_count = victim_cleanup_count.clone();
+            Closure::once_into_js(move || cleanup_count.set(cleanup_count.get() + 1))
+        })
+        .into_js_value()
+        .unchecked_into();
+        with_owner(victim_owner, || {
+            create_binding(victim, BindingTarget::Effect)
+        });
+
+        write_signal(id, JsValue::from_f64(1.0));
+        assert_eq!(victim_runs.get(), 1);
+        assert_eq!(victim_cleanups.get(), 1);
+        dispose_owner(killer_owner);
+    }
+
+    #[wasm_bindgen_test]
+    fn disposing_owner_drops_queued_layout_effects_without_a_flush() {
+        let owner = create_owner();
+        let queued: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(|| JsValue::UNDEFINED)
+            .into_js_value()
+            .unchecked_into();
+        let before = RUNTIME.with(|rt| rt.borrow().layout_queue.len());
+        with_owner(owner, || queue_layout_effect(queued));
+        assert_eq!(
+            RUNTIME.with(|rt| rt.borrow().layout_queue.len()),
+            before + 1
+        );
+
+        dispose_owner(owner);
+        assert_eq!(RUNTIME.with(|rt| rt.borrow().layout_queue.len()), before);
+    }
+
+    #[wasm_bindgen_test]
+    fn copied_layout_queue_skips_an_effect_whose_owner_was_disposed() {
+        let owner = create_owner();
+        let runs = Rc::new(Cell::new(0));
+        let disposer: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            dispose_owner(owner);
+            JsValue::UNDEFINED
+        })
+        .into_js_value()
+        .unchecked_into();
+        queue_layout_effect(disposer);
+
+        let run_count = runs.clone();
+        let queued: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            run_count.set(run_count.get() + 1);
+            JsValue::UNDEFINED
+        })
+        .into_js_value()
+        .unchecked_into();
+        with_owner(owner, || queue_layout_effect(queued));
+
+        flush_layout_effects();
+        assert_eq!(runs.get(), 0);
     }
 
     #[wasm_bindgen_test]
