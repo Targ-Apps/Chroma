@@ -338,7 +338,7 @@ usage() {
 
     _help_cmd 'standard'
     _help_body 'Dynamic plus Chroma-Fs demo and chroma-fs.json; dev.desktop default on.'
-    _help_kv 'When' 'Explore filesystem UI and Desktop develop out of the box'
+    _help_kv 'When' 'Explore the filesystem UI in a browser or with Desktop installed'
 
     _help_body 'All templates vendor pkg/ (chroma.js + chroma_bg.wasm). dev/preview/build use $CHROMA_HOME/bin/engine — no package.json, no node_modules, no build scripts in the project.'
 
@@ -465,40 +465,6 @@ install_plugins() {
             ok "$plugin copied from $src"
         fi
     done
-    LOG_CTX="$saved"
-}
-
-install_desktop() {
-    local saved="$LOG_CTX"
-    LOG_CTX=Desktop
-    local desktop_dir candidate
-    for candidate in \
-        "$WORKSPACE_ROOT/Chroma-Desktop" \
-        "$REPO_DIR/../Chroma-Desktop" \
-        "$CLI_DIR/../Chroma-Desktop"; do
-        if [ -f "$candidate/Cargo.toml" ]; then
-            desktop_dir="$candidate"
-            break
-        fi
-    done
-
-    if [ -n "${desktop_dir:-}" ]; then
-        info "Building Chroma Desktop for develop mode..."
-        if ( cd "$desktop_dir" && cargo build -q 2>/dev/null ); then
-            if [ -x "$desktop_dir/target/debug/chroma-desktop" ]; then
-                cp "$desktop_dir/target/debug/chroma-desktop" "$CHROMA_DESKTOP_BIN"
-                chmod +x "$CHROMA_DESKTOP_BIN"
-                ok "chroma-desktop ready at $CHROMA_DESKTOP_BIN"
-                LOG_CTX="$saved"
-                return 0
-            fi
-        fi
-        warn "Chroma Desktop build failed — develop mode will require a manual build."
-    elif [ -x "$CLI_DIR/desktop/chroma-desktop" ]; then
-        cp "$CLI_DIR/desktop/chroma-desktop" "$CHROMA_DESKTOP_BIN"
-        chmod +x "$CHROMA_DESKTOP_BIN"
-        ok "chroma-desktop ready at $CHROMA_DESKTOP_BIN"
-    fi
     LOG_CTX="$saved"
 }
 
@@ -692,8 +658,6 @@ cmd_install() {
     fi
 
     install_plugins
-    install_desktop
-
     info "Installing the 'chroma' command..."
     cp "$SCRIPT_SOURCE" "$CHROMA_BIN/chroma"
     chmod +x "$CHROMA_BIN/chroma"
@@ -851,8 +815,12 @@ cmd_dev() {
     done
 
     if [ "$mode" = "dynamic" ] && [ "$desktop" = "true" ] && [ "$no_desktop" = false ]; then
-        launch_dev_with_desktop "$port"
-        return
+        local desktop_bin
+        if desktop_bin="$(resolve_desktop_bin)"; then
+            launch_dev_with_desktop "$port" "$desktop_bin"
+            return
+        fi
+        warn "Chroma Desktop not found. Serving in the browser. Install Desktop separately and add chroma-desktop to PATH to use develop mode."
     fi
 
     local reload_arg
@@ -861,14 +829,12 @@ cmd_dev() {
 }
 
 launch_dev_with_desktop() {
-    local port="$1"
-    local entry name url desktop_bin
+    local port="$1" desktop_bin="$2"
+    local entry name url
     entry="$(json_field chroma.json entry)"; entry="${entry:-index.html}"
     name="$(json_field chroma.json name)"; name="${name:-Chroma app}"
     url="http://127.0.0.1:${port}/${entry}"
     url="$(append_query_param "$url" chroma_no_reload 1)"
-
-    desktop_bin="$(resolve_desktop_bin)" || die "chroma-desktop not found. Run 'chroma install' from a full workspace checkout, or pass --no-desktop."
 
     info "Starting dev server on port $port (hot-reload disabled for Desktop)..."
     CHROMA_DEV_ENGINE_PID=0
