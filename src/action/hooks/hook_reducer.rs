@@ -9,16 +9,26 @@ use crate::signals;
 #[wasm_bindgen(js_name = useReducer)]
 pub fn hook_reducer(reducer: js_sys::Function, initial: JsValue) -> js_sys::Array {
     let id = signals::create_signal(initial);
+    let error_boundary = signals::current_error_boundary();
 
     let getter =
         Closure::<dyn Fn() -> JsValue>::new(move || signals::read_signal(id)).into_js_value();
 
     let dispatch = Closure::<dyn Fn(JsValue)>::new(move |action: JsValue| {
+        if error_boundary
+            .as_ref()
+            .is_some_and(|boundary| !signals::error_boundary_is_active(boundary))
+        {
+            if let Some(boundary) = &error_boundary {
+                signals::deactivate_error_boundary(boundary);
+            }
+            return;
+        }
         let current = signals::peek_signal(id);
         match reducer.call2(&JsValue::NULL, &current, &action) {
             Ok(next) => signals::write_signal(id, next),
             Err(err) => {
-                crate::trace::log_error_with("chroma: error in reducer:", &err);
+                signals::report_error(&error_boundary, "chroma: error in reducer:", &err);
             }
         }
     })
@@ -88,6 +98,53 @@ mod tests {
                 .unwrap()
                 .as_f64(),
             Some(5.0)
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn reducer_error_reaches_the_nearest_error_boundary() {
+        let reducer: js_sys::Function =
+            Closure::<dyn Fn(JsValue, JsValue) -> Result<JsValue, JsValue>>::new(
+                |_state, _action| Err(JsValue::from_str("reducer failed")),
+            )
+            .into_js_value()
+            .unchecked_into();
+        let children: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            let pair = hook_reducer(reducer.clone(), JsValue::NULL);
+            pair.get(1)
+                .dyn_ref::<js_sys::Function>()
+                .unwrap()
+                .call1(&JsValue::NULL, &JsValue::NULL)
+                .unwrap();
+            crate::dom::document()
+                .unwrap()
+                .create_text_node("child")
+                .into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let fallback: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|error: JsValue| {
+                crate::dom::document()
+                    .unwrap()
+                    .create_text_node(&format!(
+                        "caught: {}",
+                        error.as_string().unwrap_or_default()
+                    ))
+                    .into()
+            })
+            .into_js_value()
+            .unchecked_into();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"fallback".into(), &fallback).unwrap();
+        js_sys::Reflect::set(&props, &"children".into(), &children).unwrap();
+
+        let root: web_sys::Element = crate::components::error_boundary(props.into())
+            .unwrap()
+            .unchecked_into();
+        assert_eq!(
+            root.text_content().as_deref(),
+            Some("caught: reducer failed")
         );
     }
 }
