@@ -40,20 +40,29 @@ pub(crate) fn reactive_expr(f: js_sys::Function, deps: &JsValue) -> js_sys::Func
         js_sys::Array::new()
     };
 
-    Closure::<dyn Fn() -> JsValue>::new(move || {
+    // Forward errors to the binding that owns the boundary. Keep the legacy
+    // diagnostic and getter behavior for hooks outside any boundary.
+    let scoped = signals::current_error_boundary().is_some();
+    Closure::<dyn Fn() -> Result<JsValue, JsValue>>::new(move || {
         for dep in getters.iter() {
             if let Some(getter) = dep.dyn_ref::<js_sys::Function>() {
-                let _ = getter.call0(&JsValue::NULL);
+                let value = getter.call0(&JsValue::NULL);
+                if scoped {
+                    value?;
+                }
             } else {
                 crate::trace::log_error(
                     "chroma: dependencies must be getters (functions) — pass `count`, not `count()`",
                 );
             }
         }
-        signals::untracked(|| f.call0(&JsValue::NULL)).unwrap_or_else(|err| {
-            crate::trace::log_error_with("chroma: error in an effect/memo:", &err);
-            JsValue::UNDEFINED
-        })
+        match signals::untracked(|| f.call0(&JsValue::NULL)) {
+            Err(err) if !scoped => {
+                crate::trace::log_error_with("chroma: error in an effect/memo:", &err);
+                Ok(JsValue::UNDEFINED)
+            }
+            result => result,
+        }
     })
     .into_js_value()
     .unchecked_into()

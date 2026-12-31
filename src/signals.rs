@@ -4,7 +4,8 @@
 //! Re-entrancy rule: never hold the `RUNTIME` borrow while invoking JS code
 //! (a binding expression may read or write signals).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 
@@ -28,11 +29,23 @@ pub enum BindingTarget {
 }
 
 struct Binding {
-    expr: js_sys::Function,
-    target: BindingTarget,
+    expr: Option<js_sys::Function>,
+    target: Option<BindingTarget>,
     cleanup: Option<js_sys::Function>,
+    error_boundary: Option<ErrorBoundaryRef>,
+    enabled: bool,
     #[cfg(feature = "perf-active" )]
     active: bool,
+}
+
+pub type ErrorBoundaryRef = Rc<ErrorBoundary>;
+
+pub struct ErrorBoundary {
+    slot: web_sys::Element,
+    fallback: js_sys::Function,
+    parent: Option<ErrorBoundaryRef>,
+    tripped: Cell<bool>,
+    was_connected: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -43,7 +56,9 @@ struct Runtime {
     /// Per context: stack of active provider values.
     contexts: Vec<Vec<JsValue>>,
     /// Pending layout effects: fired once mounting finishes.
-    layout_queue: Vec<js_sys::Function>,
+    layout_queue: Vec<(js_sys::Function, Option<ErrorBoundaryRef>)>,
+    /// The owner of reactive work created in the current render or callback.
+    error_boundary: Option<ErrorBoundaryRef>,
 }
 
 thread_local! {
@@ -109,12 +124,28 @@ pub fn write_signal(id: SignalId, value: JsValue) {
 
 /// Registers a reactive binding and runs it for the first time.
 pub fn create_binding(expr: js_sys::Function, target: BindingTarget) {
+    create_binding_with_boundary(expr, target, current_error_boundary());
+}
+
+pub fn create_binding_with_boundary(
+    expr: js_sys::Function,
+    target: BindingTarget,
+    error_boundary: Option<ErrorBoundaryRef>,
+) {
+    if error_boundary
+        .as_ref()
+        .is_some_and(|owner| owner.tripped.get())
+    {
+        return;
+    }
     let id = RUNTIME.with(|rt| {
         let mut rt = rt.borrow_mut();
         rt.bindings.push(Binding {
-            expr,
-            target,
+            expr: Some(expr),
+            target: Some(target),
             cleanup: None,
+            error_boundary,
+            enabled: true,
             #[cfg(feature = "perf-active" )]
             active: false,
         });
@@ -158,37 +189,69 @@ fn run_binding(id: BindingId) {
         return;
     }
 
-    let Some((expr, target, cleanup)) = RUNTIME.with(|rt| {
-        let mut rt = rt.borrow_mut();
-        rt.bindings
-            .get_mut(id)
-            .map(|b| (b.expr.clone(), b.target.clone(), b.cleanup.take()))
+    let Some((expr, target, error_boundary)) = RUNTIME.with(|rt| {
+        let rt = rt.borrow();
+        rt.bindings.get(id).and_then(|b| {
+            if !b.enabled {
+                return None;
+            }
+            Some((b.expr.clone()?, b.target.clone()?, b.error_boundary.clone()))
+        })
     }) else {
         return;
     };
+    if let Some(boundary) = &error_boundary
+        && !error_boundary_is_active(boundary)
+    {
+        deactivate_error_boundary(boundary);
+        return;
+    }
 
     // Cleanup of the previous effect, outside any tracking scope.
-    if let Some(cleanup) = cleanup
-        && let Err(err) = untracked(|| cleanup.call0(&JsValue::NULL))
-    {
-        crate::trace::log_error_with("chroma: error in effect cleanup:", &err);
+    // Leave it attached until teardown has had a chance to run it.
+    let cleanup = RUNTIME.with(|rt| rt.borrow_mut().bindings.get_mut(id)?.cleanup.take());
+    if let Some(cleanup) = cleanup {
+        let result = untracked(|| {
+            with_error_boundary(error_boundary.clone(), || cleanup.call0(&JsValue::NULL))
+        });
+        if let Err(err) = result {
+            report_error(&error_boundary, "chroma: error in effect cleanup:", &err);
+        }
+        if error_boundary
+            .as_ref()
+            .is_some_and(|boundary| !error_boundary_is_active(boundary))
+        {
+            return;
+        }
     }
 
     // Evaluate the JS expression with the tracking scope open: every getter
     // called inside registers its dependency.
-    RUNTIME.with(|rt| rt.borrow_mut().graph.begin_tracking(id));
+    let previous = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        rt.graph.begin_tracking(id);
+        std::mem::replace(&mut rt.error_boundary, error_boundary.clone())
+    });
     let result = expr.call0(&JsValue::NULL);
     RUNTIME.with(|rt| rt.borrow_mut().graph.end_tracking());
 
     match result {
+        Ok(_)
+            if error_boundary
+                .as_ref()
+                .is_some_and(|boundary| !error_boundary_is_active(boundary)) => {}
         Ok(value) => apply_result(id, &target, value),
         Err(err) => {
-            crate::trace::log_error_with("chroma: error evaluating a binding:", &err);
+            report_error(&error_boundary, "chroma: error evaluating a binding:", &err);
         }
     }
-    #[cfg(feature = "perf-active")]
     RUNTIME.with(|rt| {
-        if let Some(binding) = rt.borrow_mut().bindings.get_mut(id) { binding.active = false; }
+        let mut rt = rt.borrow_mut();
+        rt.error_boundary = previous;
+        #[cfg(feature = "perf-active")]
+        if let Some(binding) = rt.bindings.get_mut(id) {
+            binding.active = false;
+        }
     });
 }
 
@@ -209,7 +272,9 @@ fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
             if value.is_function() {
                 RUNTIME.with(|rt| {
                     if let Some(binding) = rt.borrow_mut().bindings.get_mut(id) {
-                        binding.cleanup = Some(value.unchecked_into());
+                        if binding.enabled {
+                            binding.cleanup = Some(value.unchecked_into());
+                        }
                     }
                 });
             }
@@ -225,7 +290,8 @@ fn apply_result(id: BindingId, target: &BindingTarget, value: JsValue) {
 
 /// Queues a layout effect; it will run once `render` finishes mounting.
 pub fn queue_layout_effect(expr: js_sys::Function) {
-    RUNTIME.with(|rt| rt.borrow_mut().layout_queue.push(expr));
+    let boundary = current_error_boundary();
+    RUNTIME.with(|rt| rt.borrow_mut().layout_queue.push((expr, boundary)));
 }
 
 /// Fires the pending layout effects (with the DOM already mounted). The loop
@@ -236,8 +302,132 @@ pub fn flush_layout_effects() {
         if pending.is_empty() {
             return;
         }
-        for expr in pending {
-            create_binding(expr, BindingTarget::Effect);
+        for (expr, boundary) in pending {
+            if boundary
+                .as_ref()
+                .is_none_or(|b| error_boundary_is_active(b) && error_boundary_is_mounted(b))
+            {
+                create_binding_with_boundary(expr, BindingTarget::Effect, boundary);
+            } else if let Some(boundary) = boundary {
+                deactivate_error_boundary(&boundary);
+            }
+        }
+    }
+}
+
+pub fn create_error_boundary(
+    slot: web_sys::Element,
+    fallback: js_sys::Function,
+) -> ErrorBoundaryRef {
+    Rc::new(ErrorBoundary {
+        slot,
+        fallback,
+        parent: current_error_boundary(),
+        tripped: Cell::new(false),
+        was_connected: Cell::new(false),
+    })
+}
+
+pub fn current_error_boundary() -> Option<ErrorBoundaryRef> {
+    RUNTIME.with(|rt| rt.borrow().error_boundary.clone())
+}
+
+/// A nested render can create a new effect, or return a function that creates
+/// one later. Run callbacks under their original owner, even after mount.
+pub fn with_error_boundary<T>(owner: Option<ErrorBoundaryRef>, f: impl FnOnce() -> T) -> T {
+    let previous = RUNTIME.with(|rt| std::mem::replace(&mut rt.borrow_mut().error_boundary, owner));
+    let value = f();
+    RUNTIME.with(|rt| rt.borrow_mut().error_boundary = previous);
+    value
+}
+
+fn ancestors(owner: &ErrorBoundaryRef) -> impl Iterator<Item = &ErrorBoundaryRef> {
+    std::iter::successors(Some(owner), |owner| owner.parent.as_ref())
+}
+
+pub fn error_boundary_is_active(boundary: &ErrorBoundaryRef) -> bool {
+    if ancestors(boundary).any(|ancestor| ancestor.tripped.get()) {
+        return false;
+    }
+    // Children can render synchronously while their slot is still detached.
+    error_boundary_is_mounted(boundary) || !boundary.was_connected.get()
+}
+
+pub fn error_boundary_is_mounted(boundary: &ErrorBoundaryRef) -> bool {
+    let connected = boundary.slot.is_connected();
+    if connected {
+        boundary.was_connected.set(true);
+    }
+    connected
+}
+
+pub fn report_error(boundary: &Option<ErrorBoundaryRef>, message: &str, error: &JsValue) {
+    let Some(owner) = boundary
+        .as_ref()
+        .filter(|owner| error_boundary_is_active(owner))
+    else {
+        crate::trace::log_error_with(message, error);
+        return;
+    };
+    deactivate_error_boundary(owner);
+    // A failing cleanup may already have replaced our parent.
+    if owner
+        .parent
+        .as_ref()
+        .is_some_and(|parent| !error_boundary_is_active(parent))
+    {
+        return;
+    }
+    crate::dom::clear_children(&owner.slot);
+    let result = untracked(|| {
+        with_error_boundary(owner.parent.clone(), || {
+            let value = owner.fallback.call1(&JsValue::NULL, error)?;
+            crate::dom::append_child_value(&crate::dom::document()?, &owner.slot, &value)
+        })
+    });
+    if let Err(err) = result {
+        report_error(
+            &owner.parent,
+            "chroma: error rendering ErrorBoundary fallback:",
+            &err,
+        );
+    }
+}
+
+pub fn deactivate_error_boundary(boundary: &ErrorBoundaryRef) {
+    if boundary.tripped.replace(true) {
+        return;
+    }
+    // Disable the whole subtree before calling user cleanup. A cleanup may
+    // synchronously update a signal or throw and trip the parent boundary.
+    let cleanups = RUNTIME.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        let mut cleanups = Vec::new();
+        for id in 0..rt.bindings.len() {
+            let binding = &mut rt.bindings[id];
+            let Some(owner) = &binding.error_boundary else {
+                continue;
+            };
+            if !ancestors(owner).any(|ancestor| Rc::ptr_eq(ancestor, boundary)) {
+                continue;
+            }
+            binding.enabled = false;
+            binding.expr = None;
+            binding.target = None;
+            binding.error_boundary = None;
+            if let Some(cleanup) = binding.cleanup.take() {
+                cleanups.push(cleanup);
+            }
+            rt.graph.remove_binding(id);
+        }
+        cleanups
+    });
+    for cleanup in cleanups {
+        let result = untracked(|| {
+            with_error_boundary(boundary.parent.clone(), || cleanup.call0(&JsValue::NULL))
+        });
+        if let Err(err) = result {
+            report_error(&boundary.parent, "chroma: error in effect cleanup:", &err);
         }
     }
 }

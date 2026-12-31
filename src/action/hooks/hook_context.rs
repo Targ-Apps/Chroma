@@ -33,10 +33,11 @@ pub fn hook_create_context(default_value: JsValue) -> Result<JsValue, JsValue> {
         signals::push_context(id, value);
         let children =
             js_sys::Reflect::get(&props, &"children".into()).unwrap_or(JsValue::UNDEFINED);
+        let error_boundary = signals::current_error_boundary();
         // Function children: evaluated here, with the provider on the stack.
         let evaluated = if let Some(f) = children.dyn_ref::<js_sys::Function>() {
             f.call0(&JsValue::NULL).unwrap_or_else(|err| {
-                crate::trace::log_error_with("chroma: error in Provider children:", &err);
+                signals::report_error(&error_boundary, "chroma: error in Provider children:", &err);
                 JsValue::UNDEFINED
             })
         } else {
@@ -54,7 +55,11 @@ pub fn hook_create_context(default_value: JsValue) -> Result<JsValue, JsValue> {
         match dom::create_fragment(&list) {
             Ok(fragment) => fragment.into(),
             Err(err) => {
-                crate::trace::log_error_with("chroma: error mounting the Provider:", &err);
+                signals::report_error(
+                    &error_boundary,
+                    "chroma: error mounting the Provider:",
+                    &err,
+                );
                 JsValue::UNDEFINED
             }
         }
@@ -154,5 +159,50 @@ mod tests {
         provider_fn.call1(&JsValue::NULL, &props).unwrap();
 
         assert_eq!(seen.borrow().as_deref(), Some("fallback"));
+    }
+
+    #[wasm_bindgen_test]
+    fn provider_child_error_reaches_the_nearest_error_boundary() {
+        let ctx = hook_create_context(JsValue::UNDEFINED).unwrap();
+        let provider = js_sys::Reflect::get(&ctx, &"Provider".into()).unwrap();
+        let provider_fn = provider.dyn_ref::<js_sys::Function>().unwrap().clone();
+        let provider_props = js_sys::Object::new();
+        let failing_child: js_sys::Function =
+            Closure::<dyn Fn() -> Result<JsValue, JsValue>>::new(|| {
+                Err(JsValue::from_str("provider child failed"))
+            })
+            .into_js_value()
+            .unchecked_into();
+        js_sys::Reflect::set(&provider_props, &"children".into(), &failing_child).unwrap();
+        let children: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            provider_fn
+                .call1(&JsValue::NULL, &provider_props)
+                .unwrap_or(JsValue::UNDEFINED)
+        })
+        .into_js_value()
+        .unchecked_into();
+        let fallback: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|error: JsValue| {
+                dom::document()
+                    .unwrap()
+                    .create_text_node(&format!(
+                        "caught: {}",
+                        error.as_string().unwrap_or_default()
+                    ))
+                    .into()
+            })
+            .into_js_value()
+            .unchecked_into();
+        let boundary_props = js_sys::Object::new();
+        js_sys::Reflect::set(&boundary_props, &"fallback".into(), &fallback).unwrap();
+        js_sys::Reflect::set(&boundary_props, &"children".into(), &children).unwrap();
+
+        let root: web_sys::Element = crate::components::error_boundary(boundary_props.into())
+            .unwrap()
+            .unchecked_into();
+        assert_eq!(
+            root.text_content().as_deref(),
+            Some("caught: provider child failed")
+        );
     }
 }

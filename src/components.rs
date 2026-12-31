@@ -41,6 +41,59 @@ fn prop_fn(props: &js_sys::Object, key: &str) -> Option<js_sys::Function> {
         .and_then(|v| v.dyn_ref::<js_sys::Function>().cloned())
 }
 
+/// Captures errors raised while rendering children or by reactive work they create.
+/// `fallback(error)` is rendered in place of the boundary's children after the first error.
+#[wasm_bindgen(js_name = ErrorBoundary)]
+pub fn error_boundary(props: JsValue) -> Result<JsValue, JsValue> {
+    let Some(props) = props.dyn_ref::<js_sys::Object>() else {
+        return Err(JsValue::from_str(
+            "chroma: ErrorBoundary expects a props object",
+        ));
+    };
+    let Some(fallback) = prop_fn(props, "fallback") else {
+        return Err(JsValue::from_str(
+            "chroma: ErrorBoundary requires props.fallback(error)",
+        ));
+    };
+
+    let doc = document()?;
+    let root = doc.create_element("div")?;
+    root.set_attribute("style", "display: contents")?;
+    let slot = doc.create_element("div")?;
+    slot.set_attribute("style", "display: contents")?;
+    root.append_child(&slot)?;
+
+    let boundary = signals::create_error_boundary(slot.clone(), fallback);
+    let mount_check = boundary.clone();
+    if let Some(window) = web_sys::window() {
+        let check = Closure::once_into_js(move || {
+            signals::error_boundary_is_mounted(&mount_check);
+        });
+        window.queue_microtask(check.unchecked_ref());
+    }
+
+    let result = signals::with_error_boundary(Some(boundary.clone()), || {
+        let children = js_sys::Reflect::get(props, &"children".into())?;
+        let value = if let Some(child_fn) = children.dyn_ref::<js_sys::Function>() {
+            child_fn.call0(&JsValue::NULL)?
+        } else {
+            children
+        };
+        if signals::error_boundary_is_active(&boundary) {
+            append_child_value(&doc, &slot, &value)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        signals::report_error(
+            &Some(boundary),
+            "chroma: error rendering ErrorBoundary children:",
+            &err,
+        );
+    }
+    Ok(root.into())
+}
+
 /// Formats an item for an opt-in debug diagnostic using JSON serialization.
 /// Circular or otherwise unserializable values are represented by a placeholder.
 fn debug_item_value(value: &JsValue) -> String {
@@ -317,6 +370,115 @@ mod tests {
     use wasm_bindgen_test::*;
 
     wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    fn error_boundary_renders_fallback_for_a_child_error() {
+        let fallback: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> JsValue>::new(|error: JsValue| {
+                document()
+                    .unwrap()
+                    .create_text_node(&format!(
+                        "caught: {}",
+                        error.as_string().unwrap_or_default()
+                    ))
+                    .into()
+            })
+            .into_js_value()
+            .unchecked_into();
+        let children: js_sys::Function =
+            Closure::<dyn Fn() -> Result<JsValue, JsValue>>::new(|| {
+                Err(JsValue::from_str("child failed"))
+            })
+            .into_js_value()
+            .unchecked_into();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"fallback".into(), &fallback).unwrap();
+        js_sys::Reflect::set(&props, &"children".into(), &children).unwrap();
+
+        let root: web_sys::Element = error_boundary(props.into()).unwrap().unchecked_into();
+        assert_eq!(root.text_content().as_deref(), Some("caught: child failed"));
+    }
+
+    #[wasm_bindgen_test]
+    fn nested_error_boundaries_use_the_nearest_fallback() {
+        let failing_child: js_sys::Function =
+            Closure::<dyn Fn() -> Result<JsValue, JsValue>>::new(|| {
+                Err(JsValue::from_str("nested failure"))
+            })
+            .into_js_value()
+            .unchecked_into();
+        let inner_fallback: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|_| {
+            document()
+                .unwrap()
+                .create_text_node("inner fallback")
+                .into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let inner_props = js_sys::Object::new();
+        js_sys::Reflect::set(&inner_props, &"fallback".into(), &inner_fallback).unwrap();
+        js_sys::Reflect::set(&inner_props, &"children".into(), &failing_child).unwrap();
+        let outer_children: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            error_boundary(inner_props.clone().into()).unwrap()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let outer_fallback: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|_| {
+            document()
+                .unwrap()
+                .create_text_node("outer fallback")
+                .into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let outer_props = js_sys::Object::new();
+        js_sys::Reflect::set(&outer_props, &"fallback".into(), &outer_fallback).unwrap();
+        js_sys::Reflect::set(&outer_props, &"children".into(), &outer_children).unwrap();
+
+        let root: web_sys::Element = error_boundary(outer_props.into()).unwrap().unchecked_into();
+        assert_eq!(root.text_content().as_deref(), Some("inner fallback"));
+    }
+
+    #[wasm_bindgen_test]
+    fn a_failing_fallback_is_caught_by_the_next_outer_boundary() {
+        let failing_child: js_sys::Function =
+            Closure::<dyn Fn() -> Result<JsValue, JsValue>>::new(|| {
+                Err(JsValue::from_str("child failure"))
+            })
+            .into_js_value()
+            .unchecked_into();
+        let failing_fallback: js_sys::Function =
+            Closure::<dyn Fn(JsValue) -> Result<JsValue, JsValue>>::new(|_| {
+                Err(JsValue::from_str("fallback failure"))
+            })
+            .into_js_value()
+            .unchecked_into();
+        let inner_props = js_sys::Object::new();
+        js_sys::Reflect::set(&inner_props, &"fallback".into(), &failing_fallback).unwrap();
+        js_sys::Reflect::set(&inner_props, &"children".into(), &failing_child).unwrap();
+        let outer_children: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            error_boundary(inner_props.clone().into()).unwrap()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let outer_fallback: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|_| {
+            document()
+                .unwrap()
+                .create_text_node("outer caught fallback")
+                .into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let outer_props = js_sys::Object::new();
+        js_sys::Reflect::set(&outer_props, &"fallback".into(), &outer_fallback).unwrap();
+        js_sys::Reflect::set(&outer_props, &"children".into(), &outer_children).unwrap();
+
+        let root: web_sys::Element = error_boundary(outer_props.into()).unwrap().unchecked_into();
+        assert_eq!(
+            root.text_content().as_deref(),
+            Some("outer caught fallback")
+        );
+    }
 
     fn getter_over(id: crate::graph::SignalId) -> js_sys::Function {
         Closure::<dyn Fn() -> JsValue>::new(move || read_signal(id))

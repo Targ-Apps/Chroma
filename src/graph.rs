@@ -36,6 +36,8 @@ pub struct DepGraph {
     subscribers: Vec<Vec<BindingId>>,
     /// Per binding: signals it read during its last evaluation.
     dependencies: Vec<Vec<SignalId>>,
+    /// Disabled binding ids stay reserved so live snapshots remain valid.
+    disabled: Vec<bool>,
     #[cfg(feature = "perf-deps")]
     seen: Vec<std::collections::HashSet<SignalId>>,
     /// Stack of bindings under evaluation (the top one registers reads).
@@ -50,9 +52,31 @@ impl DepGraph {
 
     pub fn add_binding(&mut self) -> BindingId {
         self.dependencies.push(Vec::new());
+        self.disabled.push(false);
         #[cfg(feature = "perf-deps")]
         self.seen.push(std::collections::HashSet::new());
         self.dependencies.len() - 1
+    }
+
+    /// Unsubscribes a binding while preserving its id slot for stable indexes.
+    pub fn remove_binding(&mut self, binding: BindingId) {
+        if let Some(disabled) = self.disabled.get_mut(binding) {
+            *disabled = true;
+        }
+        let dependencies = self
+            .dependencies
+            .get_mut(binding)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for signal in dependencies {
+            if let Some(subscribers) = self.subscribers.get_mut(signal) {
+                subscribers.retain(|&subscriber| subscriber != binding);
+            }
+        }
+        #[cfg(feature = "perf-deps")]
+        if let Some(seen) = self.seen.get_mut(binding) {
+            seen.clear();
+        }
     }
 
     /// Registers a signal read by the binding under evaluation, if any.
@@ -60,6 +84,9 @@ impl DepGraph {
         let Some(&binding) = self.tracking.last() else {
             return;
         };
+        if self.disabled.get(binding).copied().unwrap_or(true) {
+            return;
+        }
         let Some(deps) = self.dependencies.get_mut(binding) else {
             return;
         };
@@ -186,6 +213,25 @@ mod tests {
         g.track_read(s);
         g.end_tracking();
         assert_eq!(subscribers_snapshot(&g, s), vec![b]);
+    }
+
+    #[test]
+    fn remove_binding_unsubscribes_without_reusing_its_id() {
+        let mut graph = DepGraph::default();
+        let signal = graph.add_signal();
+        let removed = graph.add_binding();
+        graph.begin_tracking(removed);
+        graph.track_read(signal);
+        graph.end_tracking();
+
+        graph.remove_binding(removed);
+        assert!(subscribers_snapshot(&graph, signal).is_empty());
+        graph.begin_tracking(removed);
+        graph.track_read(signal);
+        graph.end_tracking();
+        assert!(subscribers_snapshot(&graph, signal).is_empty());
+        let next = graph.add_binding();
+        assert_eq!(next, removed + 1);
     }
 
     #[test]
