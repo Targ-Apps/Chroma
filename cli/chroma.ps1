@@ -141,6 +141,7 @@ function Show-Usage {
 
     Write-HelpCmd 'new <name> [--template static|dynamic|standard]'
     Write-HelpBody 'Scaffold .\<name> from a template (default: static).'
+    Write-HelpKv 'Alias' 'init'
     Write-HelpKv 'When' 'Starting a project; templates set mode, plugins, and desktop dev defaults'
     Write-HelpKv 'Example' 'chroma new my-app --template dynamic'
 
@@ -166,7 +167,7 @@ function Show-Usage {
     Write-HelpKv 'Why' 'Correct MIME types; same files a static host would serve'
     Write-HelpKv 'Alias' 'serve'
 
-    Write-HelpCmd 'test'
+    Write-HelpCmd 'test [paths...] [-t <regex>] [--watch] [--list] [--verbose] [--json <file>] [--junit <file>] [--timeout <ms>] [--browser <path>] [--update-visual]'
     Write-HelpBody 'Run the project tests (*.test.js, *.test.mjs, *.test.chr) in headless Firefox; exit code 0 passed, 1 failed, 2 could not run.'
     Write-HelpCmd 'build'
     Write-HelpBody 'Compile and package into chroma.json outDir (default dist\; wiped each run).'
@@ -182,6 +183,10 @@ function Show-Usage {
     Write-HelpKv '--strict' 'Fail on Node/npm leftovers.'
     Write-HelpKv '--no-schema' 'Run structural checks without a JSON Schema catalog.'
     Write-HelpKv 'When' 'Before dev or build'
+
+    Write-HelpCmd 'fs init'
+    Write-HelpBody 'Create chroma-fs.json with filesystem storage for dynamic apps and IndexedDB otherwise.'
+    Write-HelpKv 'When' 'Adding Chroma-Fs storage to an app that lacks chroma-fs.json'
 
     Write-HelpCmd 'add <lib-id> [--list] [--force] [--dry-run] [--registry <path>]'
     Write-HelpBody 'Vendor a legacy UMD/CDN library. See chroma add --help.'

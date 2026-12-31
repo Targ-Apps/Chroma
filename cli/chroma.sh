@@ -299,10 +299,10 @@ usage() {
     _help_kv 'Catalog' '$CHROMA_SCHEMAS, $CHROMA_HOME/schemas, cli/schemas, or monorepo docs catalog'
 
     _help_cmd 'fs init'
-    _help_body 'Create chroma-fs.json (indexeddb for static, filesystem for dynamic).'
+    _help_body 'Create chroma-fs.json. Dynamic apps choose storage at runtime. Other apps use IndexedDB.'
     _help_kv 'When' 'Adding Chroma-Fs storage to an app that lacks chroma-fs.json'
 
-    _help_cmd 'test [paths...] [-t <regex>] [--watch] [--json <file>] [--junit <file>] [--update-visual]'
+    _help_cmd 'test [paths...] [-t <regex>] [--watch] [--list] [--verbose] [--json <file>] [--junit <file>] [--timeout <ms>] [--browser <path>] [--update-visual]'
     _help_body 'Run the project tests (*.test.js, *.test.mjs, *.test.chr) in headless Firefox: unit, component, browser, persistence and visual.'
     _help_kv 'When' 'Before a commit, in CI, or with --watch while you write code'
     _help_kv 'Why' 'One command and one API (@chroma/t2t/test) for every kind of test; no Node, no npm, no setup'
