@@ -405,10 +405,52 @@ function Install-Chroma {
         }
     }
 
-    if ($monorepoMode -and -not $noRebaseRoot -and (Test-Path $ChromaHome)) {
-        Info "Wiping $ChromaHome for a clean reinstall (use --no-rebase-root to update in place)..."
-        Remove-Item -Recurse -Force $ChromaHome
+    # Refuse broad or unrelated destinations before creating or replacing anything.
+    if (![IO.Path]::IsPathRooted($ChromaHome)) { Fail 'CHROMA_HOME must be an absolute path.' }
+    try { $installTarget = [IO.Path]::GetFullPath($ChromaHome) }
+    catch { Fail "CHROMA_HOME is not a valid path: $ChromaHome" }
+    $homeTarget = [IO.Path]::GetFullPath($HOME)
+    $rootTarget = [IO.Path]::GetPathRoot($installTarget)
+    $installTarget = $installTarget.TrimEnd('\', '/')
+    if ($installTarget -eq $homeTarget.TrimEnd('\', '/') -or $installTarget -eq $rootTarget.TrimEnd('\', '/')) {
+        Fail "Refusing to use a drive root or the home directory as CHROMA_HOME."
     }
+    if (Test-Path -LiteralPath $installTarget) {
+        $existing = Get-Item -LiteralPath $installTarget -Force
+        if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) { Fail "Refusing to replace a symbolic link at CHROMA_HOME: $installTarget" }
+        if (-not $existing.PSIsContainer) { Fail "CHROMA_HOME exists and is not a directory: $installTarget" }
+        $marker = Test-Path -LiteralPath (Join-Path $installTarget '.chroma-install') -PathType Leaf
+        $version = Test-Path -LiteralPath (Join-Path $installTarget 'VERSION') -PathType Leaf
+        $engine = Test-Path -LiteralPath (Join-Path $installTarget 'bin/engine.exe') -PathType Leaf
+        if (-not $marker -and -not ($version -and $engine)) { Fail "Refusing to replace a directory that is not a Chroma installation: $installTarget" }
+    }
+
+    $targetParent = Split-Path -Parent $installTarget
+    [void][IO.Directory]::CreateDirectory($targetParent)
+    $stageDir = Join-Path $targetParent ('.chroma-install-' + [guid]::NewGuid().ToString('N'))
+    $backupDir = $null
+    [void][IO.Directory]::CreateDirectory($stageDir)
+    trap {
+        $failure = $_
+        if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if ($backupDir -and (Test-Path -LiteralPath $backupDir) -and !(Test-Path -LiteralPath $installTarget)) {
+            Move-Item -LiteralPath $backupDir -Destination $installTarget -ErrorAction SilentlyContinue
+        }
+        throw $failure
+    }
+    if ($noRebaseRoot -and (Test-Path -LiteralPath $installTarget -PathType Container)) {
+        Copy-Item -Path (Join-Path $installTarget '*') -Destination $stageDir -Recurse -Force
+    }
+    $script:ChromaHome = $stageDir
+    $script:ChromaBin = Join-Path $stageDir 'bin'
+    $script:ChromaTemplates = Join-Path $stageDir 'templates'
+    $script:ChromaPlugins = Join-Path $stageDir 'plugins'
+    $script:ChromaEngineSrc = Join-Path $stageDir 'engine-src'
+    $script:ChromaEngineBin = Join-Path $script:ChromaBin 'engine.exe'
+    $script:ChromaDesktopBin = Join-Path $script:ChromaBin 'chroma-desktop.exe'
+    $script:ChromaModules = Join-Path $stageDir 'modules'
 
     if ($monorepoMode -and (Test-Path $ChromaEngineSrc)) { Remove-Item -Recurse -Force $ChromaEngineSrc }
     New-Item -ItemType Directory -Force -Path (Join-Path $ChromaEngineSrc "pkg") | Out-Null
@@ -537,7 +579,36 @@ function Install-Chroma {
 
     Install-VersionFile
 
-    if ($Arguments -notcontains "--no-path") { Add-ChromaToPath }
+    Set-Content -LiteralPath (Join-Path $ChromaHome '.chroma-install') -Value 'Chroma' -Encoding ASCII
+    if (Test-Path -LiteralPath $installTarget) {
+        $backupDir = Join-Path $targetParent ('.chroma-backup-' + [guid]::NewGuid().ToString('N'))
+        Move-Item -LiteralPath $installTarget -Destination $backupDir
+    }
+    try {
+        Move-Item -LiteralPath $stageDir -Destination $installTarget
+    } catch {
+        if ($backupDir -and (Test-Path -LiteralPath $backupDir) -and !(Test-Path -LiteralPath $installTarget)) {
+            Move-Item -LiteralPath $backupDir -Destination $installTarget
+        }
+        throw
+    }
+    $script:ChromaHome = $installTarget
+    $script:ChromaBin = Join-Path $installTarget 'bin'
+    $shimPath = Join-Path $script:ChromaBin 'chroma.cmd'
+    $script:ChromaTemplates = Join-Path $installTarget 'templates'
+    $script:ChromaPlugins = Join-Path $installTarget 'plugins'
+    $script:ChromaEngineSrc = Join-Path $installTarget 'engine-src'
+    $script:ChromaEngineBin = Join-Path $script:ChromaBin 'engine.exe'
+    $script:ChromaDesktopBin = Join-Path $script:ChromaBin 'chroma-desktop.exe'
+    $script:ChromaModules = Join-Path $installTarget 'modules'
+    if ($Arguments -notcontains "--no-path") {
+        [Environment]::SetEnvironmentVariable('CHROMA_HOME', $installTarget, 'User')
+        Add-ChromaToPath
+    }
+
+    if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+        Remove-Item -LiteralPath $backupDir -Recurse -Force
+    }
 
     Write-Host ""
     Ok "Chroma environment ready ($(Get-ChromaVersionString))."
@@ -552,11 +623,13 @@ function Install-Chroma {
 
 function Add-ChromaToPath {
     $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($currentPath -and ($currentPath -split ';' -contains $ChromaBin)) {
+    if ($currentPath -and ($currentPath -split ';')[0] -eq $ChromaBin) {
         Ok "PATH already includes $ChromaBin"
         return
     }
-    $newPath = if ($currentPath) { "$ChromaBin;$currentPath" } else { $ChromaBin }
+    # Switching back to an earlier location must select its shim first.
+    $remaining = ($currentPath -split ';' | Where-Object { $_ -ne $ChromaBin }) -join ';'
+    $newPath = if ($remaining) { "$ChromaBin;$remaining" } else { $ChromaBin }
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     $env:PATH = "$ChromaBin;$env:PATH"
     Warn "Added $ChromaBin to the user PATH — open a new terminal for it to take effect everywhere."
