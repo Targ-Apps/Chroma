@@ -46,11 +46,12 @@
 //!   verb handler, independent of what is currently on screen — the shape
 //!   a webhook or an RPC bridge needs.
 //!
-//! Default navigation mode is `"hash"` (`#/path?query`), not `"history"`:
-//! Chroma's local dev/app servers (see `docs/architecture.mdx`) only serve
-//! static files by exact path with no SPA fallback, so a `pushState`d path
-//! would 404 on refresh. `"history"` mode is opt-in for hosts that do
-//! rewrite unknown paths to `index.html`.
+//! Default navigation mode is `"hash"` (`#/path?query`). `"history"` mode
+//! requires the host to serve an app shell for unknown routes. Chroma's
+//! dev and preview servers do this when `chroma.json` sets
+//! `routing.mode` to `"history"` or specifies `routing.fallback`. Missing
+//! assets such as `/bundle.js` still return 404. Other static hosts need
+//! an equivalent rewrite to the app shell.
 
 use std::collections::HashMap;
 
