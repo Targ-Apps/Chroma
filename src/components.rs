@@ -84,6 +84,84 @@ struct KeyedItem {
     wrapper: web_sys::Element,
 }
 
+struct KeyedFocusSnapshot {
+    element: web_sys::Element,
+    selection: Option<(f64, f64, JsValue)>,
+}
+
+fn keyed_focus_snapshot(
+    document: &web_sys::Document,
+    slot: &web_sys::Element,
+) -> Option<KeyedFocusSnapshot> {
+    let element = document.active_element()?;
+    if !slot.contains(Some(&element)) {
+        return None;
+    }
+    let selection = (|| {
+        let start = js_sys::Reflect::get(&element, &"selectionStart".into())
+            .ok()?
+            .as_f64()?;
+        let end = js_sys::Reflect::get(&element, &"selectionEnd".into())
+            .ok()?
+            .as_f64()?;
+        let direction = js_sys::Reflect::get(&element, &"selectionDirection".into()).ok()?;
+        Some((start, end, direction))
+    })();
+    Some(KeyedFocusSnapshot { element, selection })
+}
+
+fn is_document_focus_target(document: &web_sys::Document, element: &web_sys::Element) -> bool {
+    ["body", "documentElement"].into_iter().any(|property| {
+        js_sys::Reflect::get(document, &property.into())
+            .ok()
+            .is_some_and(|target| js_sys::Object::is(&target, element.as_ref()))
+    })
+}
+
+fn restore_keyed_focus(
+    document: &web_sys::Document,
+    slot: &web_sys::Element,
+    snapshot: Option<&KeyedFocusSnapshot>,
+) {
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    if !snapshot.element.is_connected() || !slot.contains(Some(&snapshot.element)) {
+        return;
+    }
+    if let Some(active) = document.active_element() {
+        if active.is_same_node(Some(&snapshot.element))
+            || !is_document_focus_target(document, &active)
+        {
+            return;
+        }
+    }
+
+    let Ok(focus) = js_sys::Reflect::get(&snapshot.element, &"focus".into())
+        .and_then(|value| value.dyn_into::<js_sys::Function>())
+    else {
+        return;
+    };
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"preventScroll".into(), &JsValue::TRUE);
+    if focus.call1(&snapshot.element, &options).is_err() {
+        return;
+    }
+    // A focus handler may intentionally hand control to a different field.
+    if let Some((start, end, direction)) = &snapshot.selection
+        && document.active_element().is_some_and(|node| node.is_same_node(Some(&snapshot.element)))
+        && let Ok(set_range) = js_sys::Reflect::get(&snapshot.element, &"setSelectionRange".into())
+            .and_then(|value| value.dyn_into::<js_sys::Function>())
+    {
+        let _ = set_range.call3(
+            &snapshot.element,
+            &JsValue::from_f64(*start),
+            &JsValue::from_f64(*end),
+            direction,
+        );
+    }
+}
+
 fn same_key(left: &JsValue, right: &JsValue) -> bool {
     js_sys::Object::is(left, right)
 }
@@ -188,6 +266,9 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                         let old_items = std::mem::take(&mut *previous.borrow_mut());
                         let mut used = vec![false; old_items.len()];
                         let mut next_items = Vec::with_capacity(arr.length() as usize);
+                        let mut focus = None;
+                        let mut focus_checked = false;
+                        let mut dom_changed = false;
 
                         for (index, item) in arr.iter().enumerate() {
                             let key = match keyed_item_key(&key_prop, &item, index) {
@@ -245,7 +326,13 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
 
                         for (index, old) in old_items.iter().enumerate() {
                             if !used[index] {
-                                slot.remove_child(&old.wrapper).ok();
+                                if !focus_checked {
+                                    focus = keyed_focus_snapshot(&doc, &slot);
+                                    focus_checked = true;
+                                }
+                                if slot.remove_child(&old.wrapper).is_ok() {
+                                    dom_changed = true;
+                                }
                             }
                         }
                         let mut anchor: Option<web_sys::Node> = None;
@@ -262,14 +349,25 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                                     (None, None) => true,
                                     _ => false,
                                 };
-                            if !already_before_anchor
-                                && let Err(err) = slot.insert_before(&current, anchor.as_ref())
-                            {
-                                crate::trace::log_error_with("chroma: error ordering For items:", &err);
+                            if !already_before_anchor {
+                                if !focus_checked {
+                                    focus = keyed_focus_snapshot(&doc, &slot);
+                                    focus_checked = true;
+                                }
+                                match slot.insert_before(&current, anchor.as_ref()) {
+                                    Ok(_) => dom_changed = true,
+                                    Err(err) => crate::trace::log_error_with(
+                                        "chroma: error ordering For items:",
+                                        &err,
+                                    ),
+                                }
                             }
                             anchor = Some(current);
                         }
                         *previous.borrow_mut() = next_items;
+                        if dom_changed {
+                            restore_keyed_focus(&doc, &slot, focus.as_ref());
+                        }
                     } else {
                         clear_children(&slot);
                         for (index, item) in arr.iter().enumerate() {

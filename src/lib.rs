@@ -12,6 +12,9 @@ mod signals;
 mod trace;
 mod variants;
 
+#[cfg(test)]
+mod keyed_input_state_tests;
+
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
