@@ -1,0 +1,16 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.2
+reloadable = true
+
+[libraries]
+linux.debug.x86_64 = "res://../target/debug/lib__LIB__.so"
+linux.release.x86_64 = "res://../target/release/lib__LIB__.so"
+windows.debug.x86_64 = "res://../target/debug/__LIB__.dll"
+windows.release.x86_64 = "res://../target/release/__LIB__.dll"
+macos.debug = "res://../target/debug/lib__LIB__.dylib"
+macos.release = "res://../target/release/lib__LIB__.dylib"
+android.debug.arm64 = "res://bin/android/arm64-v8a/lib__LIB__.so"
+android.release.arm64 = "res://bin/android/arm64-v8a/lib__LIB__.so"
+android.debug.x86_64 = "res://bin/android/x86_64/lib__LIB__.so"
+android.release.x86_64 = "res://bin/android/x86_64/lib__LIB__.so"

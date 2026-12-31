@@ -1,0 +1,28 @@
+[package]
+name = "__NAME__"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+godot = "0.5"
+__CHROMA_MULTIPLE__
+
+[workspace]
+
+# `unwind` (the default) stays: a panic inside a callback must not close the app.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Debug builds for Android: no debug info, or the library weighs hundreds of MB.
+[profile.android-dev]
+inherits = "dev"
+opt-level = 1
+debug = false
+strip = "debuginfo"

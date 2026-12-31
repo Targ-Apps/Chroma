@@ -1,0 +1,31 @@
+use chroma_multiple::prelude::*;
+
+chroma_multiple::app!(ui);
+
+/// The interface of the app.
+fn ui() -> Gd<Control> {
+    let name = input("Your name");
+
+    let greet = button("Say hello", Variant::Default, Size::Default);
+    let (from, typed) = (greet.clone(), name.clone());
+    greet.signals().pressed().connect(move || {
+        toast::show(&from, &format!("Hello, {}", typed.get_text()), "", ToastVariant::Success, None);
+    });
+
+    let mode = button("Light / dark", Variant::Outline, Size::Default);
+    let from = mode.clone();
+    mode.signals().pressed().connect(move || {
+        tokens::set_mode(if tokens::mode() == Mode::Dark { Mode::Light } else { Mode::Dark });
+        refresh(&from);
+    });
+
+    let mut actions = hbox(8);
+    actions.add_child(&greet);
+    actions.add_child(&mode);
+
+    let mut page = margin(24);
+    let mut content = card("__TITLE__", "Edit src/lib.rs and run the app again.", Some(name.upcast()), Some(actions.upcast()));
+    content.set_v_size_flags(SizeFlags::SHRINK_BEGIN);
+    page.add_child(&content);
+    page.upcast()
+}

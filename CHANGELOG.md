@@ -4,8 +4,8 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
-- New: modules. `chroma <name>` runs the separate program `chroma-<name>` when `<name>` is not a built-in command (found on `PATH` or in Cargo's bin directory), with the same arguments and exit code, on Linux, macOS and Windows.
-- Change: `chroma multiple` is no longer part of the CLI: it is a module, the `chroma-multiple` program that comes with Chroma-Multiple. Its commands and the installed runtime stay the same, and it adds `chroma multiple new`.
+- New: `chroma multiple new <dir>` creates a complete Chroma-Multiple app (Rust + Godot) that `chroma multiple run <dir>` compiles and opens.
+- Change: `chroma multiple` is a program of the CLI (`cli/modules/multiple`) that `chroma install` places in `$CHROMA_HOME/modules`; only `chroma` can run it. Commands, options and the installed runtime stay the same. It is written for Windows too, where it has not been tested yet.
 
 ## 0.9.1
 

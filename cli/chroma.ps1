@@ -31,6 +31,7 @@ $ChromaHome = if ($env:CHROMA_HOME) { $env:CHROMA_HOME } else { Join-Path $HOME 
 $ChromaBin = Join-Path $ChromaHome "bin"
 $ChromaTemplates = Join-Path $ChromaHome "templates"
 $ChromaPlugins = Join-Path $ChromaHome "plugins"
+$ChromaModules = Join-Path $ChromaHome "modules"
 $ChromaEngineSrc = Join-Path $ChromaHome "engine-src"
 $ChromaEngineBin = Join-Path $ChromaBin "engine.exe"
 $ChromaDesktopBin = Join-Path $ChromaBin "chroma-desktop.exe"
@@ -186,9 +187,10 @@ function Show-Usage {
     Write-HelpBody 'Vendor a legacy UMD/CDN library. See chroma add --help.'
     Write-HelpKv 'When' 'Not for first-party plugins (use install + new)'
 
-    Write-HelpCmd '<module> [args]'
-    Write-HelpBody 'Run the program chroma-<module>.exe, installed apart from this CLI (on PATH or in ~\.cargo\bin).'
-    Write-HelpKv 'multiple' 'Native desktop and Android apps with Chroma-Multiple; once installed: chroma multiple help'
+    Write-HelpCmd 'multiple <install|new|run|build|path|version> [args]'
+    Write-HelpBody 'Native desktop and Android apps with Chroma-Multiple (Rust + Godot).'
+    Write-HelpKv 'Start' 'chroma multiple install; chroma multiple new my-app; chroma multiple run my-app'
+    Write-HelpKv 'More' 'chroma multiple help'
 
     Write-HelpCmd 'help | --help | -h'
     Write-HelpBody 'Show this help.'
@@ -337,6 +339,24 @@ function Resolve-DesktopBin {
 $BuildPlugins = @("chroma-mdx", "chroma-blog", "chroma-seo", "chroma-icons", "chroma-style")
 
 # ── install ──────────────────────────────────────────────────────────────────
+# `chroma multiple`: prebuilt in a CLI package (modules\chroma-multiple-<platform>.exe), compiled here in a checkout.
+function Install-ChromaMultiple([string]$Platform) {
+    $src = Join-Path $CliDir "modules/chroma-multiple-$Platform.exe"
+    $crate = Join-Path $CliDir "modules/multiple"
+    if (!(Test-Path -LiteralPath $src -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $crate "Cargo.toml") -PathType Leaf)) {
+        Info "Compiling chroma multiple..."
+        cargo build --release --locked --manifest-path (Join-Path $crate "Cargo.toml") --target-dir (Join-Path $crate "target")
+        $src = Join-Path $crate "target/release/chroma-multiple.exe"
+    }
+    if (!(Test-Path -LiteralPath $src -PathType Leaf)) {
+        Warn "chroma multiple is not included for $Platform; the other commands are not affected."
+        return
+    }
+    New-Item -ItemType Directory -Force -Path $ChromaModules | Out-Null
+    Copy-Item -Force -LiteralPath $src (Join-Path $ChromaModules "chroma-multiple.exe")
+    Ok "chroma multiple ready"
+}
+
 function Install-Chroma {
     param([string[]]$Arguments)
 
@@ -377,6 +397,8 @@ function Install-Chroma {
             ($entries -match '  pkg/chroma_bg\.wasm$')) {
             $artifacts += 'pkg/chroma_bg.wasm'
         }
+        $multiple = "modules/chroma-multiple-windows-$engineArch.exe"
+        if (Test-Path -LiteralPath (Join-Path $CliDir $multiple) -PathType Leaf) { $artifacts += $multiple }
         foreach ($file in $artifacts) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $CliDir $file) -Algorithm SHA256).Hash
             if ($entries -notcontains "$hash  $file") { Fail "SHA-256 mismatch or missing checksum for $file." }
@@ -448,6 +470,8 @@ function Install-Chroma {
     New-Item -ItemType Directory -Force -Path $ChromaBin | Out-Null
     Copy-Item -Force $enginePrebuilt $ChromaEngineBin
     Ok "engine.exe ready at $ChromaEngineBin"
+
+    Install-ChromaMultiple "windows-$engineArch"
 
     $linterPrebuilt = Join-Path $CliDir "bin/chroma-lint.mjs"
     if (-not (Test-Path -LiteralPath $linterPrebuilt) -and $monorepoMode) {
@@ -795,17 +819,15 @@ function Invoke-ChromaLint {
 # plugins listed in chroma.json) from the installed templates. It ONLY adds what is absent: it never overwrites an
 # existing file and never deletes anything, so project source is left exactly as it is.
 
-# ── modules ──────────────────────────────────────────────────────────────────
-# A module is a separate program named chroma-<name>.exe: `chroma <name> ...` runs it with the same arguments. It is found
-# on PATH or in Cargo's bin directory. Built-in commands always win.
-function Find-ChromaModule([string]$Name) {
-    if ($Name -cnotmatch '^[a-z0-9-]+$') { return $null }
-    $found = Get-Command "chroma-$Name.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { return $found.Source }
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
-    $bin = Join-Path $cargoHome "bin\chroma-$Name.exe"
-    if (Test-Path -LiteralPath $bin -PathType Leaf) { return $bin }
-    return $null
+# ── multiple ─────────────────────────────────────────────────────────────────
+# The commands for Chroma-Multiple apps are a separate program of this CLI (cli\modules\multiple). It lives in
+# $ChromaHome\modules, outside PATH, and refuses to run without CHROMA_CLI.
+function Invoke-ChromaMultiple([string[]]$Arguments) {
+    $bin = Join-Path $ChromaModules "chroma-multiple.exe"
+    if (!(Test-Path -LiteralPath $bin -PathType Leaf)) { Fail "chroma multiple is not installed at $bin. Run 'chroma install'." }
+    $env:CHROMA_CLI = Get-ChromaVersionRaw
+    & $bin @Arguments
+    exit $LASTEXITCODE
 }
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
@@ -827,21 +849,14 @@ switch ($Command) {
     "add"     { Invoke-ChromaAdd -Arguments $Rest }
     "test"    { Invoke-ChromaTest -Arguments $Rest }
     "fs"      { Invoke-ChromaFs -Arguments $Rest }
+    "multiple" { Invoke-ChromaMultiple -Arguments $Rest }
     "help"    { Show-Usage }
     "--help"  { Show-Usage }
     "-h"      { Show-Usage }
     "--version" { Show-ChromaVersion }
     "-v"        { Show-ChromaVersion }
     default {
-        $module = Find-ChromaModule $Command
-        if ($module) {
-            & $module @Rest
-            exit $LASTEXITCODE
-        }
-        if ($Command -eq "multiple") {
-            Fail "The 'multiple' module is not installed. From a copy of Chroma-Multiple, run: cargo install --path crates/chroma-multiple-cli"
-        }
-        Err "Unknown command: $Command (and no module chroma-$Command on PATH)"
+        Err "Unknown command: $Command"
         Write-Host ""
         Show-Usage
         exit 1

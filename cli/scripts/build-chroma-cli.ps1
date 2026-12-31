@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)] [string]$OutputDirectory,
     [string]$Runtime = (Join-Path $PSScriptRoot '..\..\pkg'),
     [string]$Schemas,
+    [string]$Multiple,
     [ValidateSet('x64', 'arm64')] [string]$Architecture = 'x64'
 )
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,12 @@ $files = [ordered]@{
     'chroma.ps1' = "$repo\cli\chroma.ps1"
 }
 $files[$engineName] = $binary
+$signed = @($engineName, 'pkg/chroma_bg.wasm')
+if ($Multiple) {
+    $multipleName = "modules/chroma-multiple-windows-$Architecture.exe"
+    $files[$multipleName] = (Get-Item -LiteralPath $Multiple).FullName
+    $signed += $multipleName
+}
 foreach ($name in 'chroma.js', 'chroma.d.ts', 'chroma_bg.wasm', 'chroma_bg.wasm.d.ts', 'package.json') {
     $files["pkg/$name"] = Join-Path $runtimeDir $name
 }
@@ -58,7 +65,7 @@ foreach ($file in $files.Values) {
         throw "Missing or invalid package file: $file"
     }
 }
-$hashes = foreach ($key in $engineName, 'pkg/chroma_bg.wasm') {
+$hashes = foreach ($key in $signed) {
     $digest = (Get-FileHash -LiteralPath $files[$key] -Algorithm SHA256).Hash.ToLowerInvariant()
     "$digest  $key"
 }

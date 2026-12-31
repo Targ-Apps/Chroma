@@ -20,6 +20,7 @@ CHROMA_HOME="${CHROMA_HOME:-$HOME/.chroma}"
 CHROMA_BIN="$CHROMA_HOME/bin"
 CHROMA_TEMPLATES="$CHROMA_HOME/templates"
 CHROMA_PLUGINS="$CHROMA_HOME/plugins"
+CHROMA_MODULES="$CHROMA_HOME/modules"
 CHROMA_ENGINE_SRC="$CHROMA_HOME/engine-src"
 CHROMA_ENGINE_BIN="$CHROMA_BIN/engine"
 CHROMA_DESKTOP_BIN="$CHROMA_BIN/chroma-desktop"
@@ -314,9 +315,10 @@ usage() {
     _help_kv 'When' 'Globals/CDN scripts — not for first-party plugins (use install + new)'
     _help_kv 'More' 'chroma add --help'
 
-    _help_cmd '<module> [args]'
-    _help_body 'Run the program chroma-<module>, installed apart from this CLI (on PATH or in ~/.cargo/bin).'
-    _help_kv 'multiple' 'Native desktop and Android apps with Chroma-Multiple; once installed: chroma multiple help'
+    _help_cmd 'multiple <install|new|run|build|path|version> [args]'
+    _help_body 'Native desktop and Android apps with Chroma-Multiple (Rust + Godot).'
+    _help_kv 'Start' 'chroma multiple install; chroma multiple new my-app; chroma multiple run my-app'
+    _help_kv 'More' 'chroma multiple help'
 
     _help_cmd 'help | --help | -h'
     _help_body 'Show this help (also when the command is omitted on error).'
@@ -528,6 +530,25 @@ resolve_desktop_bin() {
 
 
 # ── install ──────────────────────────────────────────────────────────────────
+# `chroma multiple`: prebuilt in a CLI package (modules/chroma-multiple-<platform>), compiled here in a checkout.
+install_multiple() {
+    local src="$CLI_DIR/modules/chroma-multiple-$1" crate="$CLI_DIR/modules/multiple"
+    if [ ! -f "$src" ] && [ -f "$crate/Cargo.toml" ]; then
+        info "Compiling chroma multiple..."
+        cargo build --release --locked --manifest-path "$crate/Cargo.toml" --target-dir "$crate/target" || true
+        src="$crate/target/release/chroma-multiple"
+    fi
+    if [ ! -f "$src" ]; then
+        warn "chroma multiple is not included for $1; the other commands are not affected."
+        return 0
+    fi
+    mkdir -p "$CHROMA_MODULES"
+    cp "$src" "$CHROMA_MODULES/chroma-multiple.new"
+    chmod +x "$CHROMA_MODULES/chroma-multiple.new"
+    mv -f "$CHROMA_MODULES/chroma-multiple.new" "$CHROMA_MODULES/chroma-multiple"
+    ok "chroma multiple ready"
+}
+
 cmd_install() {
     LOG_CTX=Install
     local no_rebase_root=false
@@ -621,6 +642,8 @@ cmd_install() {
     chmod +x "$CHROMA_ENGINE_BIN.new"
     mv -f "$CHROMA_ENGINE_BIN.new" "$CHROMA_ENGINE_BIN"
     ok "engine binary ready at $CHROMA_ENGINE_BIN"
+
+    install_multiple "$engine_platform-$engine_arch"
 
     local linter_prebuilt="$CLI_DIR/bin/chroma-lint.mjs"
     if [ ! -f "$linter_prebuilt" ] && [ "$monorepo_mode" = true ]; then
@@ -960,26 +983,14 @@ cmd_lint() {
     exec "$node_bin" "$bundle" "$@"
 }
 
-# ── modules ──────────────────────────────────────────────────────────────────
-# A module is a separate program named chroma-<name>: `chroma <name> ...` runs it with the same arguments. It is found on
-# PATH or in Cargo's bin directory, so `cargo install <crate>` is enough to add one. Built-in commands always win.
-module_path() {
-    case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac
-    command -v "chroma-$1" 2>/dev/null && return 0
-    local bin="${CARGO_HOME:-$HOME/.cargo}/bin/chroma-$1"
-    [ -x "$bin" ] && printf '%s\n' "$bin"
-}
-
-run_module() {
-    local name="$1" bin; shift
-    if bin="$(module_path "$name")"; then
-        exec "$bin" "$@"
-    fi
-    LOG_CTX=Module
-    if [ "$name" = multiple ]; then
-        die "The 'multiple' module is not installed. From a copy of Chroma-Multiple, run: cargo install --path crates/chroma-multiple-cli"
-    fi
-    err "Unknown command: $name (and no module chroma-$name on PATH)"; echo; usage; exit 1
+# ── multiple ─────────────────────────────────────────────────────────────────
+# The commands for Chroma-Multiple apps are a separate program of this CLI (cli/modules/multiple). It lives in
+# $CHROMA_HOME/modules, outside PATH, and refuses to run without CHROMA_CLI.
+cmd_multiple() {
+    local bin="$CHROMA_MODULES/chroma-multiple"
+    LOG_CTX=Multiple
+    [ -x "$bin" ] || die "chroma multiple is not installed at $bin. Run 'chroma install'."
+    CHROMA_CLI="$(chroma_version_raw)" exec "$bin" "$@"
 }
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
@@ -1003,5 +1014,6 @@ case "$_cmd" in
     fs) shift; cmd_fs "$@" ;;
     help|--help|-h) usage ;;
     --version|-v) chroma_version ;;
-    *) run_module "$@" ;;
+    multiple) shift; cmd_multiple "$@" ;;
+    *) err "Unknown command: $_cmd"; echo; usage; exit 1 ;;
 esac

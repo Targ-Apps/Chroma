@@ -1,0 +1,18 @@
+# `chroma multiple`: a program of Chroma-CLI. `chroma install` puts it in $CHROMA_HOME/modules and only `chroma` runs it.
+[package]
+name = "chroma-multiple"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+sha2 = "0.11"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
