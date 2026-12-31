@@ -365,26 +365,62 @@ usage() {
     printf '\n'
 }
 
-# ── JSON helpers (chroma.json is a small, fixed schema we control: jq is
-# used when available, falling back to a grep/sed extraction otherwise) ──────
+# ── JSON helpers (jq is optional; the field fallback is portable awk) ────────
 json_field() {
     local file="$1" key="$2"
     if command -v jq >/dev/null 2>&1; then
-        jq -er --arg k "$key" '.. | objects | select(has($k)) | .[$k]' "$file" 2>/dev/null | head -1
+        jq -er --arg k "$key" 'del(.hosts) | .. | objects | select(has($k)) | .[$k]' "$file" 2>/dev/null | head -1
         return 0
     fi
-    { grep -oE '"'"$key"'" *: *("[^"]*"|[0-9.]+|true|false)' "$file" 2>/dev/null | head -1 \
-        | sed -E 's/.*: *"?([^"]*)"?$/\1/'; } || true
-}
-
-json_array() {
-    local file="$1" key="$2"
-    if command -v jq >/dev/null 2>&1; then
-        jq -er --arg k "$key" '.. | objects | select(has($k)) | .[$k][]' "$file" 2>/dev/null
-        return 0
-    fi
-    # Without jq: join lines first so a multi-line array is found; an absent key is not an error (set -e + pipefail).
-    { tr '\n\r\t' '   ' < "$file" 2>/dev/null | grep -oE '"'"$key"'" *: *\[[^]]*\]' | grep -oE '"[^"]*"' | tail -n +2 | tr -d '"'; } || true
+    awk -v target="$key" '
+        function ws(c) { return c == " " || c == "\t" || c == "\r" || c == "\n" }
+        { data = data $0 "\n" }
+        END {
+            depth = 0; host_depth = 0; n = length(data)
+            for (i = 1; i <= n; i++) {
+                c = substr(data, i, 1)
+                if (c == "{" || c == "[") { depth++; continue }
+                if (c == "}" || c == "]") {
+                    if (host_depth && depth == host_depth + 1) host_depth = 0
+                    depth--; continue
+                }
+                if (c != "\"") continue
+                start = i + 1; j = start; escaped = 0
+                while (j <= n) {
+                    d = substr(data, j, 1)
+                    if (d == "\"" && !escaped) break
+                    if (d == "\\" && !escaped) escaped = 1; else escaped = 0
+                    j++
+                }
+                name = substr(data, start, j - start); k = j + 1
+                while (k <= n && ws(substr(data, k, 1))) k++
+                if (substr(data, k, 1) == ":") {
+                    if (depth == 1 && name == "hosts") host_depth = depth
+                    if (name == target && !(host_depth && depth > host_depth)) {
+                        v = k + 1
+                        while (v <= n && ws(substr(data, v, 1))) v++
+                        first = substr(data, v, 1)
+                        if (first == "\"") {
+                            a = v + 1; b = a; esc = 0
+                            while (b <= n) {
+                                d = substr(data, b, 1)
+                                if (d == "\"" && !esc) break
+                                if (d == "\\" && !esc) esc = 1; else esc = 0
+                                b++
+                            }
+                            print substr(data, a, b - a)
+                        } else if (first != "{" && first != "[") {
+                            b = v
+                            while (b <= n && substr(data, b, 1) !~ /[,}\]]/ && !ws(substr(data, b, 1))) b++
+                            print substr(data, v, b - v)
+                        }
+                        exit
+                    }
+                }
+                i = j
+            }
+        }
+    ' "$file" 2>/dev/null || true
 }
 
 resolve_chroma_fs_src() {
