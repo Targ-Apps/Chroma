@@ -549,7 +549,28 @@ install_multiple() {
     ok "chroma multiple ready"
 }
 
-cmd_install() {
+verify_install_artifact() {
+    local relative="$1" expected actual
+    [ -f "$CLI_DIR/$relative" ] || die "Incomplete CLI package: $relative is missing."
+    expected="$(awk -v file="$relative" '
+        { path = $2; sub(/^\*/, "", path); sub(/\r$/, "", path) }
+        path == file { print tolower($1); exit }
+    ' "$CLI_DIR/SHA256SUMS")"
+    # Older universal archives only list native engines.
+    if [ -z "$expected" ] && [ "$relative" = pkg/chroma_bg.wasm ]; then return 0; fi
+    [ -n "$expected" ] || die "SHA-256 entry missing for $relative."
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum < "$CLI_DIR/$relative" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 < "$CLI_DIR/$relative" | awk '{print tolower($1)}')"
+    else
+        die "Cannot verify the CLI package: sha256sum or shasum is required."
+    fi
+    [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $relative."
+}
+
+# Keep the EXIT handler in the install scope even when set -e aborts a copy.
+cmd_install() (
     LOG_CTX=Install
     local no_rebase_root=false
     while [ $# -gt 0 ]; do
@@ -569,12 +590,88 @@ cmd_install() {
         die "Neither a Chroma checkout (Cargo.toml next to cli/) nor a prebuilt pkg/ next to this script was found."
     fi
 
-    if [ "$no_rebase_root" = false ] && [ -d "$CHROMA_HOME" ]; then
-        info "Wiping $CHROMA_HOME for a clean reinstall (use --no-rebase-root to update in place)..."
-        rm -rf "$CHROMA_HOME"
+    # Validate the complete install target and package before touching an existing install.
+    local requested_home="$CHROMA_HOME" target_parent target_name install_target
+    case "$requested_home" in
+        ""|"/") die "CHROMA_HOME must be a dedicated installation directory." ;;
+        /*) ;;
+        *) die "CHROMA_HOME must be an absolute path." ;;
+    esac
+    while [ "$requested_home" != "/" ] && [[ "$requested_home" == */ ]]; do
+        requested_home="${requested_home%/}"
+    done
+    [ "$requested_home" != "/" ] || die "CHROMA_HOME must be a dedicated installation directory."
+    target_name="$(basename -- "$requested_home")"
+    [ "$target_name" != "." ] && [ "$target_name" != ".." ] || die "CHROMA_HOME must name a dedicated installation directory."
+    local requested_parent
+    requested_parent="$(dirname -- "$requested_home")"
+    mkdir -p -- "$requested_parent" || die "Cannot access the parent of CHROMA_HOME: $requested_parent"
+    target_parent="$(cd -P -- "$requested_parent" && pwd)" || die "Cannot resolve the parent of CHROMA_HOME."
+    install_target="$target_parent/$target_name"
+    [ "$install_target" != "$(cd -P -- "$HOME" && pwd)" ] || die "Refusing to use the home directory as CHROMA_HOME."
+    [ ! -L "$install_target" ] || die "Refusing to replace a symbolic link at CHROMA_HOME: $install_target"
+    if [ -e "$install_target" ]; then
+        [ -d "$install_target" ] || die "CHROMA_HOME exists and is not a directory: $install_target"
+        if [ ! -f "$install_target/.chroma-install" ] && \
+            { [ ! -f "$install_target/VERSION" ] || [ ! -x "$install_target/bin/engine" ]; }; then
+            die "Refusing to replace a directory that is not a Chroma installation: $install_target"
+        fi
+    fi
+    if [ "$monorepo_mode" = false ]; then
+        [ -f "$CLI_DIR/VERSION" ] || die "Incomplete CLI package: VERSION is missing."
+        [ -f "$CLI_DIR/pkg/chroma.js" ] || die "Incomplete CLI package: pkg/chroma.js is missing."
+        [ -f "$CLI_DIR/examples/static/chroma.json" ] || die "Incomplete CLI package: examples/static/chroma.json is missing."
     fi
 
-    rm -rf "$CHROMA_ENGINE_SRC"
+    local engine_platform engine_arch engine_name engine_prebuilt
+    case "$(uname -s)" in
+        Linux) engine_platform=linux ;;
+        Darwin) engine_platform=macos ;;
+        *) die "Unsupported engine platform: $(uname -s). Supported platforms are Linux and macOS." ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) engine_arch=x64 ;;
+        aarch64|arm64) engine_arch=arm64 ;;
+        *) die "Unsupported engine architecture: $(uname -m) on $engine_platform." ;;
+    esac
+    engine_name="engine-$engine_platform-$engine_arch"
+    engine_prebuilt="$CLI_DIR/engine-server/$engine_name"
+    [ -f "$engine_prebuilt" ] || die "Prebuilt engine for $engine_platform/$engine_arch not found at $engine_prebuilt. This platform is not included in this CLI package."
+    if [ "$monorepo_mode" = false ]; then
+        [ -f "$CLI_DIR/SHA256SUMS" ] || die "Incomplete CLI package: SHA256SUMS is missing."
+        verify_install_artifact "engine-server/$engine_name"
+        verify_install_artifact pkg/chroma_bg.wasm
+        local multiple="modules/chroma-multiple-$engine_platform-$engine_arch"
+        if [ -f "$CLI_DIR/$multiple" ]; then
+            verify_install_artifact "$multiple"
+        fi
+    fi
+
+    local stage_dir backup_dir="" installation_committed=false
+    stage_dir="$(mktemp -d "$target_parent/.chroma-install.XXXXXX")" || die "Cannot create an installation staging directory beside $install_target."
+    rollback_install() {
+        local status=$?
+        if [ "$installation_committed" != true ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ] && [ ! -e "$install_target" ]; then
+            mv -- "$backup_dir" "$install_target" || warn "Could not restore the previous installation from $backup_dir."
+        fi
+        [ -z "$stage_dir" ] || rm -rf -- "$stage_dir"
+        if [ "$installation_committed" = true ] && [ -n "$backup_dir" ]; then rm -rf -- "$backup_dir"; fi
+        return "$status"
+    }
+    trap rollback_install EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ "$no_rebase_root" = true ] && [ -d "$install_target" ]; then
+        cp -R "$install_target/." "$stage_dir/"
+    fi
+    CHROMA_HOME="$stage_dir"
+    CHROMA_BIN="$CHROMA_HOME/bin"
+    CHROMA_TEMPLATES="$CHROMA_HOME/templates"
+    CHROMA_PLUGINS="$CHROMA_HOME/plugins"
+    CHROMA_ENGINE_SRC="$CHROMA_HOME/engine-src"
+    CHROMA_ENGINE_BIN="$CHROMA_BIN/engine"
+    CHROMA_DESKTOP_BIN="$CHROMA_BIN/chroma-desktop"
+    CHROMA_MODULES="$CHROMA_HOME/modules"
     mkdir -p "$CHROMA_ENGINE_SRC/pkg"
 
     if [ "$monorepo_mode" = true ]; then
@@ -623,20 +720,6 @@ cmd_install() {
     fi
 
     info "Installing the dev-server binary (engine)..."
-    local engine_platform engine_arch engine_name engine_prebuilt
-    case "$(uname -s)" in
-        Linux) engine_platform=linux ;;
-        Darwin) engine_platform=macos ;;
-        *) die "Unsupported engine platform: $(uname -s). Supported platforms are Linux and macOS." ;;
-    esac
-    case "$(uname -m)" in
-        x86_64|amd64) engine_arch=x64 ;;
-        aarch64|arm64) engine_arch=arm64 ;;
-        *) die "Unsupported engine architecture: $(uname -m) on $engine_platform." ;;
-    esac
-    engine_name="engine-$engine_platform-$engine_arch"
-    engine_prebuilt="$CLI_DIR/engine-server/$engine_name"
-    [ -f "$engine_prebuilt" ] || die "Prebuilt engine for $engine_platform/$engine_arch not found at $engine_prebuilt. This platform is not included in this CLI package."
     mkdir -p "$CHROMA_BIN"
     cp "$engine_prebuilt" "$CHROMA_ENGINE_BIN.new"
     chmod +x "$CHROMA_ENGINE_BIN.new"
@@ -701,20 +784,40 @@ cmd_install() {
 
     install_version_file
 
+    printf '%s\n' 'Chroma' > "$CHROMA_HOME/.chroma-install"
+    if [ -d "$install_target" ]; then
+        backup_dir="$(mktemp -d "$target_parent/.chroma-backup.XXXXXX")" || die "Cannot create a rollback directory beside $install_target."
+        rmdir -- "$backup_dir" || die "Cannot prepare a rollback directory beside $install_target."
+        mv -- "$install_target" "$backup_dir" || die "Cannot move the existing Chroma installation aside."
+    fi
+    if ! mv -- "$stage_dir" "$install_target"; then
+        [ -z "$backup_dir" ] || mv -- "$backup_dir" "$install_target"
+        backup_dir=""
+        die "Could not activate the new installation. The previous installation was restored."
+    fi
+    installation_committed=true
+    stage_dir=""
+    CHROMA_HOME="$install_target"
+    CHROMA_BIN="$CHROMA_HOME/bin"
+    CHROMA_TEMPLATES="$CHROMA_HOME/templates"
+    CHROMA_PLUGINS="$CHROMA_HOME/plugins"
+    CHROMA_ENGINE_SRC="$CHROMA_HOME/engine-src"
+    CHROMA_ENGINE_BIN="$CHROMA_BIN/engine"
+    CHROMA_DESKTOP_BIN="$CHROMA_BIN/chroma-desktop"
+    CHROMA_MODULES="$CHROMA_HOME/modules"
+
     add_to_path
 
     echo
     ok "Chroma environment ready ($(chroma_version))."
+    trap - EXIT INT TERM
+    [ -z "$backup_dir" ] || rm -rf -- "$backup_dir"
     echo "  Open a new terminal (or source your shell profile) and try:"
     echo "    chroma new my-app --template static"
     echo "    cd my-app && chroma dev"
-}
+)
 
 add_to_path() {
-    case "$PATH" in
-        *"$CHROMA_BIN"*) ok "PATH already includes $CHROMA_BIN"; return ;;
-    esac
-
     local profile
     case "${SHELL:-}" in
         */zsh) profile="$HOME/.zshrc" ;;
@@ -722,15 +825,19 @@ add_to_path() {
         *) profile="$HOME/.profile" ;;
     esac
 
-    if [ -f "$profile" ] && grep -q "CHROMA_HOME/bin" "$profile" 2>/dev/null; then
-        warn "A Chroma entry already exists in $profile — open a new terminal for it to take effect."
+    local home_line="export CHROMA_HOME='$(printf '%s' "$CHROMA_HOME" | sed "s/'/'\\\\''/g")'"
+    if [[ ":$PATH:" == *":$CHROMA_BIN:"* ]] && [ -f "$profile" ] && \
+        [ "$(awk '/^export CHROMA_HOME=/{line=$0} END{print line}' "$profile")" = "$home_line" ] && \
+        grep -Fqx 'export PATH="$CHROMA_HOME/bin:$PATH"' "$profile" 2>/dev/null; then
+        ok "PATH already includes $CHROMA_BIN"
+        warn "CHROMA_HOME is already configured in $profile — open a new terminal for it to take effect."
         return
     fi
 
     {
         echo ''
         echo '# Chroma CLI'
-        echo 'export CHROMA_HOME="$HOME/.chroma"'
+        printf '%s\n' "$home_line"
         echo 'export PATH="$CHROMA_HOME/bin:$PATH"'
     } >> "$profile"
     warn "Added $CHROMA_BIN to PATH in $profile — open a new terminal or run: source $profile"
