@@ -2,7 +2,7 @@
 
 Chroma is a fine-grained reactive web framework whose engine runs on Rust and WebAssembly.
 
-Each component runs once; reactive expressions stay bound to the exact DOM node they update. There is no virtual DOM and no diffing. Server-side rendering is in experimental internal development and is not available.
+Each component runs once. Reactive expressions stay bound to the exact DOM node they update. There is no virtual DOM and no diffing. Chroma renders in the browser or Chroma Desktop. Server-side rendering (SSR) is unavailable.
 
 ## Install
 
