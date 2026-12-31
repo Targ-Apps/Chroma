@@ -279,43 +279,6 @@ function Install-Plugins {
     }
 }
 
-function Install-Desktop {
-    $desktopDir = $null
-    foreach ($candidate in @(
-        (Join-Path $WorkspaceRoot "Chroma-Desktop"),
-        (Join-Path $RepoDir "Chroma-Desktop"),
-        (Join-Path $CliDir "..\Chroma-Desktop")
-    )) {
-        if (Test-Path (Join-Path $candidate "Cargo.toml")) {
-            $desktopDir = $candidate
-            break
-        }
-    }
-
-    if ($desktopDir) {
-        Info "Building Chroma Desktop for develop mode..."
-        Push-Location $desktopDir
-        try {
-            cargo build -q 2>$null
-        } catch {
-            Pop-Location
-            Warn "Chroma Desktop build failed — develop mode will require a manual build."
-            return
-        }
-        Pop-Location
-        $built = Join-Path $desktopDir "target/debug/chroma-desktop.exe"
-        if (Test-Path $built) {
-            Copy-Item -Force $built $ChromaDesktopBin
-            Ok "chroma-desktop ready at $ChromaDesktopBin"
-            return
-        }
-        Warn "Chroma Desktop build failed — develop mode will require a manual build."
-    } elseif (Test-Path (Join-Path $CliDir "desktop/chroma-desktop.exe")) {
-        Copy-Item -Force (Join-Path $CliDir "desktop/chroma-desktop.exe") $ChromaDesktopBin
-        Ok "chroma-desktop ready at $ChromaDesktopBin"
-    }
-}
-
 function Resolve-DesktopBin {
     if (Test-Path $ChromaDesktopBin) { return $ChromaDesktopBin }
     foreach ($desktopDir in @(
@@ -521,11 +484,8 @@ function Install-Chroma {
                 Copy-Item -Recurse -Force (Join-Path $source '*') $dest
             }
         }
-        $desktop = Join-Path $CliDir 'desktop/chroma-desktop.exe'
-        if (Test-Path -LiteralPath $desktop -PathType Leaf) { Copy-Item -LiteralPath $desktop -Destination $ChromaDesktopBin -Force }
     } else {
         Install-Plugins
-        Install-Desktop
     }
 
     Info "Installing the 'chroma' command..."
@@ -645,12 +605,21 @@ function Invoke-ChromaDev {
 
     $useDesktop = ($cfg.mode -eq "dynamic") -and ($cfg.dev.desktop -eq $true) -and (-not $noDesktop)
     if ($useDesktop) {
-        Launch-DevWithDesktop -Port $port -Cfg $cfg
-        return
+        $desktopBin = Resolve-DesktopBin
+        if ($desktopBin) {
+            Launch-DevWithDesktop -Port $port -Cfg $cfg -DesktopBin $desktopBin
+            return
+        }
+        Warn "Chroma Desktop not found. Serving in the browser. Install Desktop separately and add chroma-desktop to PATH to use develop mode."
     }
 
     $reloadArg = if (Test-ChromaDevReloadEnabled) { "--reload" } else { "--no-reload" }
-    & $ChromaEngineBin dev --port $port --dir . $reloadArg
+    Invoke-ChromaEngineDev -Port $port -ReloadArg $reloadArg
+}
+
+function Invoke-ChromaEngineDev {
+    param([string]$Port, [string]$ReloadArg)
+    & $ChromaEngineBin dev --port $Port --dir . $ReloadArg
 }
 
 function Test-ChromaDevReloadEnabled {
@@ -674,17 +643,12 @@ function Add-QueryParam {
 }
 
 function Launch-DevWithDesktop {
-    param([string]$Port, $Cfg)
+    param([string]$Port, $Cfg, [string]$DesktopBin)
 
     $entry = if ($Cfg.entry) { $Cfg.entry } else { "index.html" }
     $name = if ($Cfg.name) { $Cfg.name } else { "Chroma app" }
     $url = "http://127.0.0.1:${Port}/${entry}"
     $url = Add-QueryParam -Url $url -Key "chroma_no_reload" -Value "1"
-
-    $desktopBin = Resolve-DesktopBin
-    if (-not $desktopBin) {
-        Fail "chroma-desktop not found. Run 'chroma install' from a full workspace checkout, or pass --no-desktop."
-    }
 
     Info "Starting dev server on port $Port (hot-reload disabled for Desktop)..."
     $env:CHROMA_DEV_RELOAD = "0"
@@ -693,7 +657,7 @@ function Launch-DevWithDesktop {
     try {
         Start-Sleep -Milliseconds 400
         Info "Opening Chroma Desktop in develop mode..."
-        & $desktopBin --develop --url $url --title $name
+        & $DesktopBin --develop --url $url --title $name
     } finally {
         if ($engine -and -not $engine.HasExited) {
             Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue

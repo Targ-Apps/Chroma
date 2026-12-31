@@ -7,6 +7,13 @@ $sha = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash
 if ((Get-Content -LiteralPath "$($zip.DirectoryName)\SHA256SUMS") -notcontains "$sha  $($zip.Name)") {
     throw 'Release ZIP checksum does not match.'
 }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archiveReader = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+try {
+    if ($archiveReader.Entries | Where-Object FullName -Match '(^|[\\/])chroma-desktop(\.exe)?$') {
+        throw 'The CLI package must not contain a Chroma Desktop executable.'
+    }
+} finally { $archiveReader.Dispose() }
 $oldPath = $env:Path
 $oldHome = $env:CHROMA_HOME
 $oldSchemas = $env:CHROMA_SCHEMAS
@@ -27,7 +34,6 @@ function Test-Install([int]$ExitCode, [string]$Message) {
 
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, $source)
     $manifest = Get-Content -LiteralPath "$source\SHA256SUMS"
     $bundled = @(Get-ChildItem -LiteralPath "$source\engine-server" -Filter 'engine-windows-*.exe' -File)
