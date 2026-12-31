@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
-use crate::{Result, runtime, unknown, value};
+use crate::{Result, android, runtime, unknown, value};
 
 /// Plantilla de una app. `__NAME__`, `__LIB__`, `__TITLE__`, `__ID__` y `__CHROMA_MULTIPLE__` se reemplazan al crearla.
-const TEMPLATE: [(&str, &str); 9] = [
+const TEMPLATE: [(&str, &str); 8] = [
     ("Cargo.toml", include_str!("../template/Cargo.toml.tmpl")),
     (".gitignore", include_str!("../template/gitignore.tmpl")),
-    (".cargo/config.toml", include_str!("../template/cargo-config.toml.tmpl")),
     ("src/lib.rs", include_str!("../template/src/lib.rs.tmpl")),
     ("godot/project.godot", include_str!("../template/godot/project.godot.tmpl")),
     ("godot/app.tscn", include_str!("../template/godot/app.tscn")),
@@ -103,14 +102,20 @@ fn app_dir(dir: Option<&str>) -> Result<PathBuf> {
     std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-fn cargo_build(app: &Path, release: bool) -> Result<()> {
+/// Cargo desde la carpeta de la app, para que valgan su `.cargo/config.toml` y su `rust-toolchain.toml`.
+pub fn cargo(app: &Path) -> Command {
     let mut cargo = Command::new("cargo");
+    cargo.current_dir(app);
+    cargo
+}
+
+pub fn cargo_build(app: &Path, release: bool) -> Result<()> {
+    let mut cargo = cargo(app);
     cargo.arg("build").args(env::var("CARGO_FLAGS").unwrap_or_default().split_whitespace());
     if release {
         cargo.arg("--release");
     }
-    // Desde la carpeta de la app, para que valga su `.cargo/config.toml`.
-    match cargo.current_dir(app).status() {
+    match cargo.status() {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => Err("cargo build failed".into()),
         Err(e) => Err(format!("cargo is required to build the app, install Rust from https://rustup.rs ({e})")),
@@ -118,23 +123,39 @@ fn cargo_build(app: &Path, release: bool) -> Result<()> {
 }
 
 pub fn build(args: &[String]) -> Result<()> {
-    let (mut dir, mut release) = (None, false);
-    for arg in args {
+    let (mut dir, mut for_android, mut options) = (None, false, android::Options::default());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--release" => release = true,
+            "--android" => for_android = true,
+            "--release" => options.release = true,
+            "--aab" => options.aab = true,
+            "--abis" => options.abis = Some(android::abis(value(&mut it, "--abis")?)?),
             other if other.starts_with('-') || dir.is_some() => return Err(unknown(other)),
             other => dir = Some(other),
         }
     }
-    cargo_build(&app_dir(dir)?, release)
+    let app = app_dir(dir)?;
+    if for_android {
+        // Un AAB solo sirve para publicarlo.
+        options.release |= options.aab;
+        return android::build(&app, &options).map(|_| ());
+    }
+    if options.aab || options.abis.is_some() {
+        return Err("--aab and --abis need --android".into());
+    }
+    cargo_build(&app, options.release)
 }
 
 pub fn run(args: &[String]) -> Result<()> {
     let (mut dir, mut scene, mut compile, mut extra) = (None, None, true, &[][..]);
+    let (mut for_android, mut device) = (false, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--no-build" => compile = false,
+            "--android" => for_android = true,
+            "--device" => device = Some(value(&mut it, "--device")?),
             "--scene" => scene = Some(value(&mut it, "--scene")?),
             "--" => {
                 extra = it.as_slice();
@@ -145,6 +166,15 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     let app = app_dir(dir)?;
+    if for_android {
+        if scene.is_some() || !extra.is_empty() {
+            return Err("--scene and arguments after -- do not work with --android".into());
+        }
+        return android::run(&app, device, compile);
+    }
+    if device.is_some() {
+        return Err("--device needs --android".into());
+    }
     let bin = runtime::installed()?;
     if compile {
         cargo_build(&app, false)?;

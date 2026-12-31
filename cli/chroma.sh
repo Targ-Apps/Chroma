@@ -315,9 +315,10 @@ usage() {
     _help_kv 'When' 'Globals/CDN scripts — not for first-party plugins (use install + new)'
     _help_kv 'More' 'chroma add --help'
 
-    _help_cmd 'multiple <install|new|run|build|path|version> [args]'
+    _help_cmd 'multiple <install|new|run|build|android|path|version> [args]'
     _help_body 'Native desktop and Android apps with Chroma-Multiple (Rust + Godot).'
     _help_kv 'Start' 'chroma multiple install; chroma multiple new my-app; chroma multiple run my-app'
+    _help_kv 'Android' 'chroma multiple android (checks your tools); chroma multiple build my-app --android'
     _help_kv 'More' 'chroma multiple help'
 
     _help_cmd 'help | --help | -h'

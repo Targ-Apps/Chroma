@@ -33,7 +33,12 @@ code=0; bash "$CLI" multiple run "$tmp/my-app" --no-build >"$tmp/out" 2>&1 || co
 [ "$code" = 1 ] && grep -q 'chroma multiple install' "$tmp/out" || fail "run must ask for the runtime"
 printf 'PASS chroma multiple creates an app and keeps the exit code\n'
 
+grep -q 'capabilities = \["internet"\]' "$tmp/my-app/Cargo.toml" || fail "a new app must declare its Android capabilities"
+if JAVA_HOME=/nope ANDROID_HOME=/nope bash "$CLI" multiple android >"$tmp/out" 2>&1; then fail "android must fail when tools are missing"; fi
+grep -q 'JAVA_HOME is /nope' "$tmp/out" && grep -q 'platforms;android-' "$tmp/out" || fail "android must say what is missing"
+printf 'PASS chroma multiple android says which tools are missing\n'
+
 if bash "$CLI" nope >"$tmp/out" 2>&1; then fail "an unknown command must fail"; fi
 grep -q 'Unknown command: nope' "$tmp/out" || fail "unknown command message"
-bash "$CLI" help >"$tmp/out" 2>&1; grep -q 'multiple <install' "$tmp/out" || fail "help must document it"
+bash "$CLI" help >"$tmp/out" 2>&1; grep -q 'multiple <install.*android' "$tmp/out" || fail "help must document it"
 printf 'PASS help documents it and unknown commands are refused\n'

@@ -16,6 +16,16 @@ fn base_url(version: &str) -> String {
     env::var("CHROMA_MULTIPLE_GODOT_BASE").unwrap_or_else(|_| format!("https://github.com/godotengine/godot/releases/download/{version}"))
 }
 
+/// Versión de las plantillas de exportación, como la escribe Godot: `4.6-stable` → `4.6.stable`.
+pub fn templates_version() -> String {
+    godot_version().replace('-', ".")
+}
+
+pub fn templates_url() -> String {
+    let version = godot_version();
+    format!("{}/Godot_v{version}_export_templates.tpz", base_url(&version))
+}
+
 fn home() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("CHROMA_MULTIPLE_HOME") {
         return Ok(dir.into());
@@ -139,7 +149,7 @@ fn download(url: &str, to: &Path) -> Result<()> {
 }
 
 /// Windows trae `tar` (bsdtar), que abre zips; en Linux y macOS se usa `unzip`.
-fn unzip(zip: &Path, to: &Path) -> Result<()> {
+pub fn unzip(zip: &Path, to: &Path) -> Result<()> {
     if cfg!(windows) {
         run(Command::new("tar").arg("-xf").arg(zip).arg("-C").arg(to), "tar")
     } else {

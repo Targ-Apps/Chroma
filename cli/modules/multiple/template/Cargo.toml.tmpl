@@ -11,6 +11,10 @@ crate-type = ["cdylib"]
 godot = "0.5"
 __CHROMA_MULTIPLE__
 
+# What the app may use on Android: internet, notifications, location, activity, vibration, biometrics, bluetooth.
+[package.metadata.chroma-multiple.android]
+capabilities = ["internet"]
+
 [workspace]
 
 # `unwind` (the default) stays: a panic inside a callback must not close the app.

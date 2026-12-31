@@ -4,8 +4,12 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
+- New: `chroma multiple build <dir> --android` makes an APK, `--release` signs it with your key and `--aab` makes the bundle for Google Play; `chroma multiple run <dir> --android` installs the app on the connected phone or emulator and opens it. The CLI downloads no Android tools: it finds the ones you have (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME`, `CHROMA_MULTIPLE_TEMPLATES`, or their usual folders) and changes none of them.
+- New: `chroma multiple android` lists those tools, where each one was found, and how to get the ones that are missing.
+- New: each Chroma-Multiple app declares what it uses on Android, and the links that open it, in `[package.metadata.chroma-multiple.android]` of its `Cargo.toml`. A new app declares only `internet`.
+- New: Chroma-Multiple apps can vibrate, share, open the camera of the system, ask for the fingerprint, face or screen lock, hide their screen from screenshots and recent apps, and use Bluetooth Low Energy.
 - New: `chroma multiple new <dir>` creates a complete Chroma-Multiple app (Rust + Godot) that `chroma multiple run <dir>` compiles and opens.
-- Change: `chroma multiple` is a program of the CLI (`cli/modules/multiple`) that `chroma install` places in `$CHROMA_HOME/modules`; only `chroma` can run it. Commands, options and the installed runtime stay the same. It is written for Windows too, where it has not been tested yet.
+- Change: `chroma multiple` is a program of the CLI (`cli/modules/multiple`) that `chroma install` places in `$CHROMA_HOME/modules`; only `chroma` can run it. The existing commands, options and the installed runtime stay the same. It is written for Windows too, where it has not been tested yet.
 
 ## 0.9.1
 

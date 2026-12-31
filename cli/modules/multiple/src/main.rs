@@ -1,8 +1,11 @@
 //! `chroma multiple`: parte de Chroma-CLI. `chroma` lo ejecuta desde su propia carpeta y pone `CHROMA_CLI`; por su cuenta no
 //! funciona.
 
+mod android;
+mod manifest;
 mod project;
 mod runtime;
+mod tools;
 
 use std::process::ExitCode;
 
@@ -19,13 +22,24 @@ chroma multiple — native desktop and Android apps with Chroma-Multiple (Rust +
       Create an app. It uses the chroma-multiple framework from its repository; --library takes a local copy.
   chroma multiple run [dir] [--scene res://x.tscn] [--no-build] [-- <godot args>]
       Build the app and open it. Environment variables reach the app (CATALOG_FORM=phone, APP_MODE=dark, ...).
+  chroma multiple run [dir] --android [--device <serial>] [--no-build]
+      Build the app, install it on the connected phone or emulator and open it.
   chroma multiple build [dir] [--release]
       Build the app only.
-  chroma multiple path          Print the runtime binary (for scripts and Android export).
+  chroma multiple build [dir] --android [--release] [--aab] [--abis arm64,x86_64]
+      Make an APK in <dir>/dist. --release signs it with your key; --aab makes the bundle that Google Play asks for
+      (always a release). Default --abis: arm64,x86_64 (phones and emulator); arm64 for a release.
+      What the app may use (internet, notifications, ...) and its links are declared in its Cargo.toml.
+  chroma multiple android       Check the Android tools: where each one was found, or how to get it.
+  chroma multiple path          Print the runtime binary (for scripts).
   chroma multiple version       Print the runtime version.
 
 Environment: CHROMA_MULTIPLE_HOME (install dir, default ~/.local/share/chroma/multiple),
 CHROMA_MULTIPLE_GODOT_VERSION (default 4.6-stable), CARGO_FLAGS (for example --offline).
+Android tools, which you download: JAVA_HOME (JDK 17 to 23), ANDROID_HOME or ANDROID_SDK_ROOT (default: the usual folder),
+ANDROID_NDK_HOME or ANDROID_NDK_ROOT (NDK 27 or newer; default: the newest in the SDK) and CHROMA_MULTIPLE_TEMPLATES
+(Godot export templates 4.6; default: Godot's usual folder). They are used as they are: nothing is added to them.
+Release key: GODOT_ANDROID_KEYSTORE_RELEASE_PATH, GODOT_ANDROID_KEYSTORE_RELEASE_USER, GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD.
 ";
 
 fn main() -> ExitCode {
@@ -52,6 +66,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         "new" => project::new(rest),
         "build" => project::build(rest),
         "run" => project::run(rest),
+        "android" => rest.first().map_or_else(tools::report, |a| Err(unknown(a))),
         "help" | "--help" | "-h" => {
             print!("{HELP}");
             Ok(())

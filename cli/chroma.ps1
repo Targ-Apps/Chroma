@@ -187,9 +187,10 @@ function Show-Usage {
     Write-HelpBody 'Vendor a legacy UMD/CDN library. See chroma add --help.'
     Write-HelpKv 'When' 'Not for first-party plugins (use install + new)'
 
-    Write-HelpCmd 'multiple <install|new|run|build|path|version> [args]'
+    Write-HelpCmd 'multiple <install|new|run|build|android|path|version> [args]'
     Write-HelpBody 'Native desktop and Android apps with Chroma-Multiple (Rust + Godot).'
     Write-HelpKv 'Start' 'chroma multiple install; chroma multiple new my-app; chroma multiple run my-app'
+    Write-HelpKv 'Android' 'chroma multiple android (checks your tools); chroma multiple build my-app --android'
     Write-HelpKv 'More' 'chroma multiple help'
 
     Write-HelpCmd 'help | --help | -h'
