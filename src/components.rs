@@ -84,8 +84,17 @@ struct KeyedItem {
     wrapper: web_sys::Element,
 }
 
-fn same_key(left: &JsValue, right: &JsValue) -> bool {
-    js_sys::Object::is(left, right)
+fn keyed_lookup_key(key: &JsValue, positive_zero: &JsValue, negative_zero: &JsValue) -> JsValue {
+    if let Some(number) = key.as_f64()
+        && number == 0.0
+    {
+        return if number.is_sign_negative() {
+            negative_zero.clone()
+        } else {
+            positive_zero.clone()
+        };
+    }
+    key.clone()
 }
 
 /// Conditional rendering: `e(Show, { when: getter, fallback: () => ... }, () => ...)`.
@@ -189,6 +198,31 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                         let mut used = vec![false; old_items.len()];
                         let mut next_items = Vec::with_capacity(arr.length() as usize);
 
+                        // Skip map setup for first render and clearing an already empty list.
+                        // Map uses SameValueZero, so private sentinels preserve Object.is's
+                        // distinction between +0 and -0.
+                        let lookup_state = if arr.length() > 0 && !old_items.is_empty() {
+                            let old_indices = js_sys::Map::new();
+                            let next_duplicate = js_sys::Map::new();
+                            let positive_zero = js_sys::Object::new().into();
+                            let negative_zero = js_sys::Object::new().into();
+                            for (old_index, old) in old_items.iter().enumerate() {
+                                let Some(key) = old.key.as_ref() else {
+                                    continue;
+                                };
+                                let lookup = keyed_lookup_key(key, &positive_zero, &negative_zero);
+                                let indices = old_indices
+                                    .get(&lookup)
+                                    .dyn_into::<js_sys::Array>()
+                                    .unwrap_or_else(|_| js_sys::Array::new());
+                                indices.push(&JsValue::from_f64(old_index as f64));
+                                old_indices.set(&lookup, &indices);
+                            }
+                            Some((old_indices, next_duplicate, positive_zero, negative_zero))
+                        } else {
+                            None
+                        };
+
                         for (index, item) in arr.iter().enumerate() {
                             let key = match keyed_item_key(&key_prop, &item, index) {
                                 Ok(key) => Some(key),
@@ -198,11 +232,23 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
                                 }
                             };
                             let old_index = key.as_ref().and_then(|key| {
-                                old_items.iter().enumerate().find_map(|(old_index, old)| {
-                                    (!used[old_index]
-                                        && old.key.as_ref().is_some_and(|old_key| same_key(old_key, key)))
-                                        .then_some(old_index)
-                                })
+                                let (old_indices, next_duplicate, positive_zero, negative_zero) =
+                                    lookup_state.as_ref()?;
+                                let lookup = keyed_lookup_key(key, positive_zero, negative_zero);
+                                let indices = old_indices
+                                    .get(&lookup)
+                                    .dyn_into::<js_sys::Array>()
+                                    .ok()?;
+                                let cursor = next_duplicate
+                                    .get(&lookup)
+                                    .as_f64()
+                                    .unwrap_or(0.0) as u32;
+                                let old_index = indices.get(cursor).as_f64()? as usize;
+                                next_duplicate.set(
+                                    &lookup,
+                                    &JsValue::from_f64((cursor + 1) as f64),
+                                );
+                                Some(old_index)
                             });
 
                             let wrapper = if let Some(old_index) = old_index {
@@ -515,6 +561,98 @@ mod tests {
         assert_eq!(updated.len(), 3);
         assert!(updated[0].is_same_node(Some(&initial[0])));
         assert!(updated[2].is_same_node(Some(&initial[1])));
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_reuses_keys_after_a_key_function_throws() {
+        let items = create_signal(
+            js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into(),
+        );
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        let key = Closure::<dyn Fn(JsValue) -> Result<JsValue, JsValue>>::new(|item| {
+            let id = js_sys::Reflect::get(&item, &"id".into())?;
+            if id.as_string().as_deref() == Some("throws") {
+                Err(JsValue::from_str("test key error"))
+            } else {
+                Ok(id)
+            }
+        });
+        js_sys::Reflect::set(&props, &"key".into(), &key.into_js_value()).unwrap();
+        let render: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|item| {
+            let input = document().unwrap().create_element("input").unwrap();
+            let id = js_sys::Reflect::get(&item, &"id".into())
+                .unwrap()
+                .as_string()
+                .unwrap();
+            input.set_attribute("data-id", &id).unwrap();
+            input.into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+        let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+        let initial = input_nodes(&root);
+
+        write_signal(
+            items,
+            js_sys::Array::of3(&keyed_item("throws"), &keyed_item("a"), &keyed_item("b")).into(),
+        );
+        let updated = input_nodes(&root);
+        assert_eq!(updated.len(), 3);
+        assert!(updated[1].is_same_node(Some(&initial[0])));
+        assert!(updated[2].is_same_node(Some(&initial[1])));
+    }
+
+    #[wasm_bindgen_test]
+    fn for_each_key_lookup_preserves_object_is_and_duplicate_order() {
+        let shared_object: JsValue = js_sys::Object::new().into();
+        let shared_symbol: JsValue = js_sys::Symbol::iterator().into();
+        let values = |negative_zero_first: bool| {
+            let array = js_sys::Array::new();
+            array.push(&shared_object);
+            array.push(&JsValue::from_f64(f64::NAN));
+            if negative_zero_first {
+                array.push(&JsValue::from_f64(-0.0));
+                array.push(&JsValue::from_f64(0.0));
+            } else {
+                array.push(&JsValue::from_f64(0.0));
+                array.push(&JsValue::from_f64(-0.0));
+            }
+            array.push(&shared_symbol);
+            array.push(&shared_object);
+            array.push(&JsValue::from_f64(f64::NAN));
+            array.push(&shared_symbol);
+            array
+        };
+        let items = create_signal(values(false).into());
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        let key: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|item| item)
+            .into_js_value()
+            .unchecked_into();
+        js_sys::Reflect::set(&props, &"key".into(), &key).unwrap();
+        let render: js_sys::Function = Closure::<dyn Fn(JsValue) -> JsValue>::new(|_| {
+            document().unwrap().create_element("input").unwrap().into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+        let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+        let initial = input_nodes(&root);
+        assert_eq!(initial.len(), 8);
+
+        write_signal(items, values(true).into());
+        let updated = input_nodes(&root);
+        assert_eq!(updated.len(), 8);
+        assert!(updated[0].is_same_node(Some(&initial[0])));
+        assert!(updated[1].is_same_node(Some(&initial[1])));
+        assert!(updated[2].is_same_node(Some(&initial[3])));
+        assert!(updated[3].is_same_node(Some(&initial[2])));
+        assert!(updated[4].is_same_node(Some(&initial[4])));
+        assert!(updated[5].is_same_node(Some(&initial[5])));
+        assert!(updated[6].is_same_node(Some(&initial[6])));
+        assert!(updated[7].is_same_node(Some(&initial[7])));
     }
 
     #[wasm_bindgen_test]
