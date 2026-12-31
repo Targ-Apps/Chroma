@@ -160,11 +160,13 @@ function Show-Usage {
     Write-HelpKv '--no-desktop' 'Browser only when dev.desktop is true'
     Write-HelpKv '--static' 'Same as chroma preview — run chroma build first'
 
-    Write-HelpCmd 'preview [--port <n>] [--dir <path>] [--host <ip>]'
+    Write-HelpCmd 'preview [--port <n>] [--dir <path>] [--host <ip>] [--spa]'
     Write-HelpBody 'Serve the build output (outDir) like a static host — no hot reload, no injection.'
     Write-HelpKv 'When' 'After chroma build; smoke-test dist\ before deploy'
     Write-HelpKv 'Why' 'Correct MIME types; same files a static host would serve'
     Write-HelpKv 'Alias' 'serve'
+    Write-HelpKv '--spa' 'Use the entry page for unknown extensionless routes'
+    Write-HelpKv 'Example' 'chroma build; chroma preview --port 4173 --spa'
 
     Write-HelpCmd 'test'
     Write-HelpBody 'Run the project tests (*.test.js, *.test.mjs, *.test.chr) in headless Firefox; exit code 0 passed, 1 failed, 2 could not run.'
@@ -585,10 +587,12 @@ function Invoke-ChromaPreview {
             $i++
         } elseif ($arg -match '^--(port|dir|host)=(.*)$') {
             $engineArgs += @("--$($Matches[1])", $Matches[2])
+        } elseif ($arg -eq "--spa") {
+            $engineArgs += "--spa"
         } elseif ($arg -in @("--static", "--no-desktop", "--no-hot-reload", "--no-reload", "--hot-reload", "--reload")) {
             continue
         } else {
-            Fail "Unknown option for 'chroma preview': $arg (use --port <n>, --dir <path> or --host <ip>)"
+            Fail "Unknown option for 'chroma preview': $arg (use --port <n>, --dir <path>, --host <ip> or --spa)"
         }
     }
 

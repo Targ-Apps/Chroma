@@ -275,12 +275,13 @@ usage() {
     _help_kv '--static' 'Same as chroma preview — run chroma build first'
     _help_kv 'Example' 'chroma dev --port 5173'
 
-    _help_cmd 'preview [--port <n>] [--dir <path>] [--host <ip>]'
+    _help_cmd 'preview [--port <n>] [--dir <path>] [--host <ip>] [--spa]'
     _help_body 'Serve the build output (outDir) over HTTP like a static host — no hot reload, no injection.'
     _help_kv 'When' 'After chroma build; smoke-test dist/ before upload or handoff'
     _help_kv 'Why' 'Correct MIME types (.wasm, .chr, .xml); same files a static host would serve'
     _help_kv 'Alias' 'serve'
-    _help_kv 'Example' 'chroma build && chroma preview --port 4173'
+    _help_kv '--spa' 'Use the entry page for unknown extensionless routes'
+    _help_kv 'Example' 'chroma build && chroma preview --port 4173 --spa'
 
     _help_cmd 'build'
     _help_body 'Compile and package into chroma.json outDir (default dist/; folder wiped each run).'
@@ -795,10 +796,11 @@ cmd_preview() {
             --dir=*) engine_args+=(--dir "${1#*=}"); shift ;;
             --host) [ $# -ge 2 ] || die "--host needs a value"; engine_args+=(--host "$2"); shift 2 ;;
             --host=*) engine_args+=(--host "${1#*=}"); shift ;;
+            --spa) engine_args+=(--spa); shift ;;
             --static) shift ;;
             --no-desktop|--no-hot-reload|--no-reload|--hot-reload|--reload) shift ;;
             *)
-                die "Unknown option for 'chroma preview': $1 (use --port <n>, --dir <path> or --host <ip>)"
+                die "Unknown option for 'chroma preview': $1 (use --port <n>, --dir <path>, --host <ip> or --spa)"
                 ;;
         esac
     done
