@@ -4,18 +4,16 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use super::reactive_expr;
-use crate::signals::{self, BindingTarget};
+use crate::signals;
 
 /// Reactive side effect. The first run is deferred to a microtask (after the
 /// component mounts); subsequent runs are synchronous when a dependency
-/// changes. If it returns a function, it is used as a cleanup before each
-/// re-run.
+/// changes. A returned cleanup runs before each re-run and when the owning
+/// item is removed. Removing an item before the microtask cancels the effect.
 #[wasm_bindgen(js_name = useEffect)]
 pub fn hook_effect(effect: js_sys::Function, deps: JsValue) -> Result<(), JsValue> {
     let expr = reactive_expr(effect, &deps);
-    let cb = Closure::once_into_js(move || {
-        signals::create_binding(expr, BindingTarget::Effect);
-    });
+    let cb = Closure::once_into_js(signals::deferred_effect(expr));
     web_sys::window()
         .ok_or_else(|| JsValue::from_str("chroma: no window available"))?
         .queue_microtask(cb.unchecked_ref());
@@ -58,6 +56,48 @@ mod tests {
 
         flush_microtasks().await;
         assert!(ran.get());
+    }
+
+    #[wasm_bindgen_test]
+    async fn for_removal_cleans_up_mounted_effects_and_cancels_pending_ones() {
+        let items = create_signal(js_sys::Array::new().into());
+        let source = create_signal(JsValue::from_f64(0.0));
+        let runs = Rc::new(Cell::new(0));
+        let cleanups = Rc::new(Cell::new(0));
+        let (r, c) = (runs.clone(), cleanups.clone());
+        let effect = Closure::<dyn Fn() -> JsValue>::new(move || {
+            read_signal(source);
+            r.set(r.get() + 1);
+            let c = c.clone();
+            Closure::once_into_js(move || c.set(c.get() + 1))
+        });
+        let effect: js_sys::Function = effect.into_js_value().unchecked_into();
+        let each = Closure::<dyn Fn() -> JsValue>::new(move || read_signal(items));
+        let render = Closure::<dyn Fn(JsValue) -> JsValue>::new(move |item| {
+            hook_effect(effect.clone(), JsValue::UNDEFINED).unwrap();
+            item
+        });
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), each.as_ref()).unwrap();
+        js_sys::Reflect::set(&props, &"children".into(), render.as_ref()).unwrap();
+        let parent = signals::create_owner();
+        signals::with_owner(parent, || crate::components::for_each(props.into())).unwrap();
+
+        write_signal(items, js_sys::Array::of1(&"mounted".into()).into());
+        flush_microtasks().await;
+        assert_eq!(runs.get(), 1);
+        write_signal(items, js_sys::Array::new().into());
+        assert_eq!(cleanups.get(), 1);
+        write_signal(source, JsValue::from_f64(1.0));
+        assert_eq!(runs.get(), 1);
+
+        write_signal(items, js_sys::Array::of1(&"pending".into()).into());
+        write_signal(items, js_sys::Array::new().into());
+        flush_microtasks().await;
+        write_signal(source, JsValue::from_f64(2.0));
+        assert_eq!(runs.get(), 1);
+        assert_eq!(cleanups.get(), 1);
+        signals::dispose_owner(parent);
     }
 
     #[wasm_bindgen_test]
