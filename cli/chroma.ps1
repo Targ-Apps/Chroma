@@ -186,6 +186,10 @@ function Show-Usage {
     Write-HelpBody 'Vendor a legacy UMD/CDN library. See chroma add --help.'
     Write-HelpKv 'When' 'Not for first-party plugins (use install + new)'
 
+    Write-HelpCmd '<module> [args]'
+    Write-HelpBody 'Run the program chroma-<module>.exe, installed apart from this CLI (on PATH or in ~\.cargo\bin).'
+    Write-HelpKv 'multiple' 'Native desktop and Android apps with Chroma-Multiple; once installed: chroma multiple help'
+
     Write-HelpCmd 'help | --help | -h'
     Write-HelpBody 'Show this help.'
 
@@ -791,10 +795,22 @@ function Invoke-ChromaLint {
 # plugins listed in chroma.json) from the installed templates. It ONLY adds what is absent: it never overwrites an
 # existing file and never deletes anything, so project source is left exactly as it is.
 
+# ── modules ──────────────────────────────────────────────────────────────────
+# A module is a separate program named chroma-<name>.exe: `chroma <name> ...` runs it with the same arguments. It is found
+# on PATH or in Cargo's bin directory. Built-in commands always win.
+function Find-ChromaModule([string]$Name) {
+    if ($Name -cnotmatch '^[a-z0-9-]+$') { return $null }
+    $found = Get-Command "chroma-$Name.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { return $found.Source }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
+    $bin = Join-Path $cargoHome "bin\chroma-$Name.exe"
+    if (Test-Path -LiteralPath $bin -PathType Leaf) { return $bin }
+    return $null
+}
+
 # ── dispatch ─────────────────────────────────────────────────────────────────
 switch ($Command) {
-    { $_ -in @("help", "--help", "-h", "--version", "-v") } { }
-    default { Show-ChromaStartup }
+    { $_ -in @("install", "new", "init", "recreate", "dev", "preview", "serve", "build", "validate", "lint", "add", "test", "fs") } { Show-ChromaStartup }
 }
 
 switch ($Command) {
@@ -811,14 +827,21 @@ switch ($Command) {
     "add"     { Invoke-ChromaAdd -Arguments $Rest }
     "test"    { Invoke-ChromaTest -Arguments $Rest }
     "fs"      { Invoke-ChromaFs -Arguments $Rest }
-    "multiple" { Err "chroma multiple (the Chroma-Multiple runtime) is available on Linux and macOS for now: use chroma.sh."; exit 1 }
     "help"    { Show-Usage }
     "--help"  { Show-Usage }
     "-h"      { Show-Usage }
     "--version" { Show-ChromaVersion }
     "-v"        { Show-ChromaVersion }
     default {
-        Err "Unknown command: $Command"
+        $module = Find-ChromaModule $Command
+        if ($module) {
+            & $module @Rest
+            exit $LASTEXITCODE
+        }
+        if ($Command -eq "multiple") {
+            Fail "The 'multiple' module is not installed. From a copy of Chroma-Multiple, run: cargo install --path crates/chroma-multiple-cli"
+        }
+        Err "Unknown command: $Command (and no module chroma-$Command on PATH)"
         Write-Host ""
         Show-Usage
         exit 1

@@ -4,6 +4,9 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
+- New: modules. `chroma <name>` runs the separate program `chroma-<name>` when `<name>` is not a built-in command (found on `PATH` or in Cargo's bin directory), with the same arguments and exit code, on Linux, macOS and Windows.
+- Change: `chroma multiple` is no longer part of the CLI: it is a module, the `chroma-multiple` program that comes with Chroma-Multiple. Its commands and the installed runtime stay the same, and it adds `chroma multiple new`.
+
 ## 0.9.1
 
 - Fix: on Windows, `chroma.ps1` failed to start in PowerShell 5.1 (`UnexpectedToken`); it now runs and passes user flags such as `--verbose` through to the engine.
