@@ -30,34 +30,34 @@ pub fn hook_create_context(default_value: JsValue) -> Result<JsValue, JsValue> {
             value
         };
 
-        signals::push_context(id, value);
         let children =
             js_sys::Reflect::get(&props, &"children".into()).unwrap_or(JsValue::UNDEFINED);
-        // Function children: evaluated here, with the provider on the stack.
-        let evaluated = if let Some(f) = children.dyn_ref::<js_sys::Function>() {
-            f.call0(&JsValue::NULL).unwrap_or_else(|err| {
-                crate::trace::log_error_with("chroma: error in Provider children:", &err);
-                JsValue::UNDEFINED
-            })
-        } else {
-            children
-        };
-        signals::pop_context(id);
+        // Function children: evaluated here, and mounted here, with the provider active.
+        signals::provide(id, value, || {
+            let evaluated = if let Some(f) = children.dyn_ref::<js_sys::Function>() {
+                f.call0(&JsValue::NULL).unwrap_or_else(|err| {
+                    crate::trace::log_error_with("chroma: error in Provider children:", &err);
+                    JsValue::UNDEFINED
+                })
+            } else {
+                children
+            };
 
-        let list = if evaluated.is_null() || evaluated.is_undefined() {
-            js_sys::Array::new()
-        } else if js_sys::Array::is_array(&evaluated) {
-            evaluated.unchecked_into()
-        } else {
-            js_sys::Array::of1(&evaluated)
-        };
-        match dom::create_fragment(&list) {
-            Ok(fragment) => fragment.into(),
-            Err(err) => {
-                crate::trace::log_error_with("chroma: error mounting the Provider:", &err);
-                JsValue::UNDEFINED
+            let list = if evaluated.is_null() || evaluated.is_undefined() {
+                js_sys::Array::new()
+            } else if js_sys::Array::is_array(&evaluated) {
+                evaluated.unchecked_into()
+            } else {
+                js_sys::Array::of1(&evaluated)
+            };
+            match dom::create_fragment(&list) {
+                Ok(fragment) => fragment.into(),
+                Err(err) => {
+                    crate::trace::log_error_with("chroma: error mounting the Provider:", &err);
+                    JsValue::UNDEFINED
+                }
             }
-        }
+        })
     })
     .into_js_value();
     js_sys::Reflect::set(&ctx, &"Provider".into(), &provider)?;

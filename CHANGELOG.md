@@ -4,6 +4,13 @@ All notable changes to the Chroma engine and CLI are documented here.
 
 ## Unreleased
 
+- New: `batch(fn)` groups several writes: what shows them updates once, when `fn` returns.
+- New: `render()` returns a function that takes the tree out again: it removes the nodes, runs the cleanups and stops everything the component created.
+- New: SVG tags (`svg`, `path`, `circle`, `linearGradient`…) are created in the SVG namespace, so `e("svg", …)` is painted. Before, they were HTML elements that showed nothing.
+- Change: what a reactive expression creates lives until its next run. Bindings, effects and memos of content that was replaced, of items a list removed or of a route that was left stop running, and their cleanups run. Before, they kept running for as long as the page was open, so an app got slower the more it was used.
+- Change: a write runs each reader once, however many memos lie in between, and a memo is computed when it is read. A memo that gives the same primitive does not run its readers, and a text or attribute that would not change is not written.
+- Fix: `useContext` inside a reactive expression finds the same provider when the expression runs again. Before, only the first run did.
+- Performance, in Firefox, before and after: creating 1000 rows 7.1 → 4.4 ms; adding one row to 1000 with `key` 0.80 → 0.22 ms; swapping two 2.7 → 0.24 ms; shuffling them all 3.9 → 1.4 ms; selecting one of 1000 rows 3.1 → 0.36 ms; 10,000 text updates 12 → 6.2 ms. The engine keeps its size (47 KB compressed). `node bench/run.mjs` in the engine repository repeats the measurement.
 - New: `chroma multiple build <dir> --android` makes an APK, `--release` signs it with your key and `--aab` makes the bundle for Google Play; `chroma multiple run <dir> --android` installs the app on the connected phone or emulator and opens it. The CLI downloads no Android tools: it finds the ones you have (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_NDK_HOME`, `CHROMA_MULTIPLE_TEMPLATES`, or their usual folders) and changes none of them.
 - New: `chroma multiple android` lists those tools, where each one was found, and how to get the ones that are missing.
 - New: each Chroma-Multiple app declares what it uses on Android, and the links that open it, in `[package.metadata.chroma-multiple.android]` of its `Cargo.toml`. A new app declares only `internet`.

@@ -1,135 +1,349 @@
-//! Signal ↔ binding dependency graph.
+//! Signal ↔ binding dependency graph, and who owns what.
 //!
-//! It knows nothing about values or the DOM: only ids and subscriptions. This
-//! makes it natively testable, without a browser or wasm.
+//! It knows nothing about values or the DOM: only ids, subscriptions, states and ownership. This makes it natively
+//! testable, without a browser or wasm. It never calls back: `signals.rs` runs the JS code and asks here what is next.
+//!
+//! - **Ownership.** A node created while another one runs belongs to it. When the owner runs again or is disposed,
+//!   everything it created goes first, so a replaced piece of UI stops listening.
+//! - **One run per write.** Writing a signal only *marks*: direct readers become [`State::Dirty`], readers that depend on
+//!   it through a memo become [`State::Check`]. Each one is then brought up to date once, whatever the number of paths.
+
+use std::collections::VecDeque;
 
 pub type SignalId = usize;
 pub type BindingId = usize;
 
-/// Sentinel binding for untracked scopes: it does not exist in `dependencies`,
-/// so every read made under it is discarded without subscribing.
-pub const UNTRACKED: BindingId = BindingId::MAX;
+/// How much a binding knows about being out of date.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum State {
+    #[default]
+    Clean,
+    /// A memo it reads may have changed: bring the memo up to date to know.
+    Check,
+    /// Something it reads did change.
+    Dirty,
+}
 
-#[cfg(feature = "perf-snapshot")]
+/// A binding at one point of its life. Ids are reused; `life` tells a binding from the next one with its id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingRef {
+    pub id: BindingId,
+    life: u32,
+}
+
+/// Subscription of one run of a binding. Running again (or dying) changes `run`, which makes the old ones stale at once:
+/// nobody has to search the subscriber lists to take them out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Subscription {
+    id: BindingId,
+    run: u32,
+}
+
+/// Lists that collect stale entries are cleaned when they reach this length, then at twice what was left.
+const MIN_COMPACT: usize = 16;
+
 #[derive(Default)]
-pub(crate) struct SubscriberSnapshot {
-    inline: [BindingId; 8],
-    len: usize,
-    overflow: Vec<BindingId>,
-}
-#[cfg(feature = "perf-snapshot")]
-impl IntoIterator for SubscriberSnapshot {
-    type Item = BindingId;
-    type IntoIter = std::iter::Chain<
-        std::iter::Take<std::array::IntoIter<BindingId, 8>>,
-        std::vec::IntoIter<BindingId>,
-    >;
-    fn into_iter(self) -> Self::IntoIter {
-        self.inline.into_iter().take(self.len).chain(self.overflow)
-    }
+struct Signal {
+    subscribers: Vec<Subscription>,
+    compact_at: usize,
+    /// The memo that writes it, if any.
+    memo: Option<BindingId>,
 }
 
+#[derive(Default)]
+struct Binding {
+    alive: bool,
+    life: u32,
+    run: u32,
+    state: State,
+    running: bool,
+    /// Signal a memo writes.
+    output: Option<SignalId>,
+    /// Memo signals read in the last run (plain signals push their changes; only memos have to be asked).
+    memos_read: Vec<SignalId>,
+    /// Whether the last run read any signal at all.
+    reads: bool,
+    owner: Option<BindingId>,
+    owned: Vec<BindingRef>,
+    compact_at: usize,
+}
 
 #[derive(Default)]
 pub struct DepGraph {
-    /// Per signal: subscribed bindings.
-    subscribers: Vec<Vec<BindingId>>,
-    /// Per binding: signals it read during its last evaluation.
-    dependencies: Vec<Vec<SignalId>>,
-    #[cfg(feature = "perf-deps")]
-    seen: Vec<std::collections::HashSet<SignalId>>,
-    /// Stack of bindings under evaluation (the top one registers reads).
-    tracking: Vec<BindingId>,
+    signals: Vec<Signal>,
+    free_signals: Vec<SignalId>,
+    bindings: Vec<Binding>,
+    free_bindings: Vec<BindingId>,
+    /// Dead bindings whose id may still be on the call stack; `reap` makes them reusable.
+    graveyard: Vec<BindingId>,
+    /// Who registers the reads right now (`None` on top: nobody).
+    tracking: Vec<Option<BindingId>>,
+    /// Non-memo bindings waiting to be brought up to date.
+    queue: VecDeque<BindingRef>,
 }
 
 impl DepGraph {
+    // --- Signals ---------------------------------------------------------------------------------------------------
+
     pub fn add_signal(&mut self) -> SignalId {
-        self.subscribers.push(Vec::new());
-        self.subscribers.len() - 1
+        if let Some(id) = self.free_signals.pop() {
+            return id;
+        }
+        self.signals.push(Signal::default());
+        self.signals.len() - 1
     }
 
-    pub fn add_binding(&mut self) -> BindingId {
-        self.dependencies.push(Vec::new());
-        #[cfg(feature = "perf-deps")]
-        self.seen.push(std::collections::HashSet::new());
-        self.dependencies.len() - 1
+    /// Forgets a signal nobody can reach any more; its id will be reused.
+    pub fn remove_signal(&mut self, signal: SignalId) {
+        self.signals[signal] = Signal::default();
+        self.free_signals.push(signal);
     }
+
+    /// The memo behind a signal when its value may be out of date.
+    pub fn stale_memo(&self, signal: SignalId) -> Option<BindingId> {
+        let memo = self.signals.get(signal)?.memo?;
+        let binding = &self.bindings[memo];
+        (binding.alive && !binding.running && binding.state != State::Clean).then_some(memo)
+    }
+
+    // --- Bindings and ownership ------------------------------------------------------------------------------------
+
+    /// Registers a binding that belongs to `owner`. `output`: the signal it writes, for a memo.
+    pub fn add_binding(&mut self, owner: Option<BindingId>, output: Option<SignalId>) -> BindingRef {
+        let id = self.free_bindings.pop().unwrap_or_else(|| {
+            self.bindings.push(Binding::default());
+            self.bindings.len() - 1
+        });
+        // a dead owner (it was replaced while it ran) still collects: `take_owned` empties it when that run ends
+        let binding = &mut self.bindings[id];
+        binding.alive = true;
+        binding.state = State::Clean;
+        binding.output = output;
+        binding.owner = owner;
+        let reference = BindingRef { id, life: binding.life };
+        if let Some(signal) = output {
+            self.signals[signal].memo = Some(id);
+        }
+        if let Some(owner) = owner {
+            if self.bindings[owner].owned.len() >= self.bindings[owner].compact_at.max(MIN_COMPACT) {
+                let mut owned = std::mem::take(&mut self.bindings[owner].owned);
+                owned.retain(|&child| self.is_alive(child));
+                self.bindings[owner].compact_at = owned.len() * 2;
+                self.bindings[owner].owned = owned;
+            }
+            self.bindings[owner].owned.push(reference);
+        }
+        reference
+    }
+
+    pub fn is_alive(&self, binding: BindingRef) -> bool {
+        self.bindings.get(binding.id).is_some_and(|b| b.alive && b.life == binding.life)
+    }
+
+    pub fn owns_any(&self, id: BindingId) -> bool {
+        !self.bindings[id].owned.is_empty()
+    }
+
+    /// Whether the last run read any signal: a binding that did not will never run again.
+    pub fn has_reads(&self, id: BindingId) -> bool {
+        self.bindings[id].reads
+    }
+
+    /// Disposes everything `id` owns, recursively. Returns the ids, each one after what it owned.
+    pub fn take_owned(&mut self, id: BindingId) -> Vec<BindingId> {
+        let mut dead = Vec::new();
+        let mut pending = std::mem::take(&mut self.bindings[id].owned);
+        while let Some(child) = pending.pop() {
+            if !self.is_alive(child) {
+                continue;
+            }
+            self.kill(child.id);
+            dead.push(child.id);
+            pending.append(&mut self.bindings[child.id].owned);
+        }
+        // parents were reached before what they own
+        dead.reverse();
+        dead
+    }
+
+    /// Ends a binding (not what it owns: see [`take_owned`](Self::take_owned)).
+    pub fn kill(&mut self, id: BindingId) {
+        let binding = &mut self.bindings[id];
+        binding.alive = false;
+        binding.life = binding.life.wrapping_add(1);
+        binding.run = binding.run.wrapping_add(1);
+        binding.state = State::Clean;
+        binding.memos_read.clear();
+        if let Some(signal) = binding.output.take()
+            && self.signals[signal].memo == Some(id)
+        {
+            self.signals[signal].memo = None;
+        }
+        self.graveyard.push(id);
+    }
+
+    /// Makes the ids of dead bindings reusable. Only safe with no binding on the call stack.
+    pub fn reap(&mut self) {
+        for id in std::mem::take(&mut self.graveyard) {
+            let binding = &mut self.bindings[id];
+            *binding = Binding { life: binding.life, run: binding.run, ..Binding::default() };
+            self.free_bindings.push(id);
+        }
+    }
+
+    // --- Tracking --------------------------------------------------------------------------------------------------
 
     /// Registers a signal read by the binding under evaluation, if any.
     pub fn track_read(&mut self, signal: SignalId) {
-        let Some(&binding) = self.tracking.last() else {
+        let Some(&Some(id)) = self.tracking.last() else {
             return;
         };
-        let Some(deps) = self.dependencies.get_mut(binding) else {
+        let (Some(source), Some(binding)) = (self.signals.get_mut(signal), self.bindings.get_mut(id)) else {
             return;
         };
-        // Consecutive duplicate reads are common; skip the linear scan.
-        if deps.last() == Some(&signal) {
+        if !binding.alive {
             return;
         }
-        #[cfg(feature = "perf-deps")]
-        let duplicate = {
-            let seen = &mut self.seen[binding];
-            if seen.capacity() > 0 { !seen.insert(signal) }
-            else if deps.len() >= 32 { seen.extend(deps.iter().copied()); !seen.insert(signal) }
-            else { deps.contains(&signal) }
-        };
-        #[cfg(not(feature = "perf-deps"))]
-        let duplicate = deps.contains(&signal);
-        if !duplicate {
-            deps.push(signal);
-            if let Some(subs) = self.subscribers.get_mut(signal) {
-                subs.push(binding);
-            }
+        let subscription = Subscription { id, run: binding.run };
+        // Repeated reads are nearly always the latest subscription. One that is not (another binding read in between)
+        // is stored twice, which is harmless: marking a binding again does nothing.
+        if source.subscribers.last() == Some(&subscription) {
+            return;
+        }
+        if source.subscribers.len() >= source.compact_at.max(MIN_COMPACT) {
+            let bindings = &self.bindings;
+            source.subscribers.retain(|s| bindings[s.id].run == s.run);
+            source.compact_at = source.subscribers.len() * 2;
+        }
+        source.subscribers.push(subscription);
+        let is_memo = source.memo.is_some();
+        let binding = &mut self.bindings[id];
+        binding.reads = true;
+        if is_memo {
+            binding.memos_read.push(signal);
         }
     }
 
-    /// Opens a binding's tracking scope, discarding its dependencies from the
-    /// previous evaluation (they may have changed).
-    pub fn begin_tracking(&mut self, binding: BindingId) {
-        #[cfg(feature = "perf-deps")]
-        if let Some(seen) = self.seen.get_mut(binding) { seen.clear(); }
-        if let Some(deps) = self.dependencies.get_mut(binding) {
-            #[cfg(feature = "perf-deps")]
-            for signal in deps.drain(..) {
-                if let Some(subs) = self.subscribers.get_mut(signal) { subs.retain(|&b| b != binding); }
-            }
-            #[cfg(not(feature = "perf-deps"))]
-            for signal in std::mem::take(deps) {
-                if let Some(subs) = self.subscribers.get_mut(signal) { subs.retain(|&b| b != binding); }
-            }
-        }
-        self.tracking.push(binding);
+    /// Starts a run: forgets what the previous one read (it may change) and registers reads from now on.
+    pub fn begin_run(&mut self, id: BindingId) {
+        let binding = &mut self.bindings[id];
+        binding.run = binding.run.wrapping_add(1);
+        binding.state = State::Clean;
+        binding.running = true;
+        binding.reads = false;
+        binding.memos_read.clear();
+        self.tracking.push(Some(id));
     }
 
-    pub fn end_tracking(&mut self) {
+    pub fn end_run(&mut self, id: BindingId) {
+        self.tracking.pop();
+        self.bindings[id].running = false;
+    }
+
+    /// Number of the current run: changes every time the binding runs again or dies.
+    pub fn run(&self, id: BindingId) -> u32 {
+        self.bindings[id].run
+    }
+
+    /// Opens a scope whose reads subscribe nobody.
+    pub fn begin_untracked(&mut self) {
+        self.tracking.push(None);
+    }
+
+    pub fn end_untracked(&mut self) {
         self.tracking.pop();
     }
 
-    /// Whether `binding` is anywhere on the tracking stack right now, i.e.
-    /// its expression is currently mid-evaluation (possibly nested inside
-    /// another binding's evaluation via a reentrant signal write).
-    pub fn is_evaluating(&self, binding: BindingId) -> bool {
-        self.tracking.contains(&binding)
+    // --- Changes ---------------------------------------------------------------------------------------------------
+
+    /// Marks everything that depends on a signal that changed and queues what has to run. Bindings that are running right
+    /// now are not marked but reported in `reentrant`: they wrote to something they read.
+    pub fn mark_changed(&mut self, signal: SignalId, reentrant: &mut Vec<BindingId>) {
+        self.mark_subscribers(signal, State::Dirty, reentrant);
     }
 
-    /// Snapshot of bindings to notify after a signal write (cloned so notification
-    /// can run bindings without holding the runtime borrow).
-    #[cfg(not(feature = "perf-snapshot"))]
-    pub(crate) fn subscriber_snapshot(&self, signal: SignalId) -> Vec<BindingId> {
-        self.subscribers.get(signal).cloned().unwrap_or_default()
-    }
-    #[cfg(feature = "perf-snapshot")]
-    pub(crate) fn subscriber_snapshot(&self, signal: SignalId) -> SubscriberSnapshot {
-        let subs = self.subscribers.get(signal).map(Vec::as_slice).unwrap_or_default();
-        let mut out = SubscriberSnapshot::default();
-        if subs.len() <= out.inline.len() {
-            out.inline[..subs.len()].copy_from_slice(subs);
-            out.len = subs.len();
-        } else {
-            out.overflow = subs.to_vec();
+    fn mark_subscribers(&mut self, signal: SignalId, state: State, reentrant: &mut Vec<BindingId>) {
+        let Some(source) = self.signals.get_mut(signal) else {
+            return;
+        };
+        let mut subscribers = std::mem::take(&mut source.subscribers);
+        subscribers.retain(|s| self.bindings[s.id].run == s.run);
+        for s in &subscribers {
+            self.mark(s.id, state, reentrant);
         }
-        out
+        let source = &mut self.signals[signal];
+        source.compact_at = subscribers.len() * 2;
+        source.subscribers = subscribers;
+    }
+
+    fn mark(&mut self, id: BindingId, state: State, reentrant: &mut Vec<BindingId>) {
+        let binding = &mut self.bindings[id];
+        if binding.running {
+            if !reentrant.contains(&id) {
+                reentrant.push(id);
+            }
+            return;
+        }
+        let before = binding.state;
+        if before >= state {
+            return;
+        }
+        binding.state = state;
+        if before != State::Clean {
+            return; // whatever depends on it is already marked
+        }
+        match binding.output {
+            // a memo waits to be read: its readers ask for it
+            Some(signal) => self.mark_subscribers(signal, State::Check, reentrant),
+            None => self.queue.push_back(BindingRef { id, life: binding.life }),
+        }
+    }
+
+    pub fn next_queued(&mut self) -> Option<BindingRef> {
+        while let Some(next) = self.queue.pop_front() {
+            if self.is_alive(next) && self.bindings[next.id].state != State::Clean {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    pub fn state(&self, id: BindingId) -> State {
+        self.bindings[id].state
+    }
+
+    /// The memos whose answer decides whether a [`State::Check`] binding has to run.
+    pub fn memos_read(&self, id: BindingId) -> Vec<SignalId> {
+        self.bindings[id].memos_read.clone()
+    }
+
+    /// Its memos did not change: nothing to do.
+    pub fn settle(&mut self, id: BindingId) {
+        self.bindings[id].state = State::Clean;
+    }
+
+    /// Owners of `id` that are out of date, outermost first. They go before it: running them may replace it.
+    pub fn stale_owners(&self, id: BindingId) -> Vec<BindingRef> {
+        let mut stale = Vec::new();
+        let mut owner = self.bindings[id].owner;
+        while let Some(id) = owner {
+            let binding = &self.bindings[id];
+            if binding.alive && binding.state != State::Clean {
+                stale.push(BindingRef { id, life: binding.life });
+            }
+            owner = binding.owner;
+        }
+        stale.reverse();
+        stale
+    }
+
+    /// `[signals, bindings]` in use.
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub fn counts(&self) -> [usize; 2] {
+        [
+            self.signals.len() - self.free_signals.len(),
+            self.bindings.len() - self.free_bindings.len() - self.graveyard.len(),
+        ]
     }
 }
 
@@ -137,189 +351,193 @@ impl DepGraph {
 mod tests {
     use super::*;
 
-    #[test]
-    fn subscriber_snapshot_preserves_order_and_survives_graph_changes() {
-        for count in [0, 1, 7, 8, 9, 256] {
-            let mut graph = DepGraph::default();
-            let signal = graph.add_signal();
-            for _ in 0..count {
-                let binding = graph.add_binding();
-                graph.begin_tracking(binding);
-                graph.track_read(signal);
-                graph.end_tracking();
-            }
-            let snapshot = graph.subscriber_snapshot(signal);
-            for binding in 0..count {
-                graph.begin_tracking(binding);
-                graph.end_tracking();
-            }
-            assert_eq!(snapshot.into_iter().collect::<Vec<_>>(), (0..count).collect::<Vec<_>>());
-            assert!(graph.subscriber_snapshot(signal).into_iter().next().is_none());
+    /// Runs `id` reading `signals`.
+    fn run(g: &mut DepGraph, id: BindingId, signals: &[SignalId]) {
+        g.begin_run(id);
+        for &signal in signals {
+            g.track_read(signal);
         }
+        g.end_run(id);
     }
 
-
-    fn subscribers_snapshot(g: &DepGraph, signal: SignalId) -> Vec<BindingId> {
-        g.subscriber_snapshot(signal).into_iter().collect()
+    fn binding(g: &mut DepGraph, signals: &[SignalId]) -> BindingRef {
+        let b = g.add_binding(None, None);
+        run(g, b.id, signals);
+        b
     }
 
-    #[test]
-    fn add_signal_should_return_incrementing_ids() {
-        let mut g = DepGraph::default();
-        assert_eq!((g.add_signal(), g.add_signal()), (0, 1));
+    fn memo(g: &mut DepGraph, signals: &[SignalId]) -> (BindingRef, SignalId) {
+        let output = g.add_signal();
+        let b = g.add_binding(None, Some(output));
+        run(g, b.id, signals);
+        (b, output)
     }
 
-    #[test]
-    fn track_read_outside_tracking_scope_should_not_subscribe() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        g.track_read(s);
-        assert!(subscribers_snapshot(&g, s).is_empty());
-    }
-
-    #[test]
-    fn track_read_inside_tracking_scope_should_subscribe_binding() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        let b = g.add_binding();
-        g.begin_tracking(b);
-        g.track_read(s);
-        g.end_tracking();
-        assert_eq!(subscribers_snapshot(&g, s), vec![b]);
-    }
-
-    #[test]
-    fn track_read_twice_should_subscribe_once() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        let b = g.add_binding();
-        g.begin_tracking(b);
-        g.track_read(s);
-        g.track_read(s);
-        g.end_tracking();
-        assert_eq!(subscribers_snapshot(&g, s), vec![b]);
-    }
-
-    #[test]
-    fn begin_tracking_should_clear_previous_dependencies() {
-        let mut g = DepGraph::default();
-        let s1 = g.add_signal();
-        let s2 = g.add_signal();
-        let b = g.add_binding();
-
-        // First evaluation: reads s1.
-        g.begin_tracking(b);
-        g.track_read(s1);
-        g.end_tracking();
-
-        // Second evaluation: now it only reads s2.
-        g.begin_tracking(b);
-        g.track_read(s2);
-        g.end_tracking();
-
-        assert!(subscribers_snapshot(&g, s1).is_empty());
-        assert_eq!(subscribers_snapshot(&g, s2), vec![b]);
-    }
-
-    #[test]
-    fn untracked_scope_should_suppress_subscription() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        let b = g.add_binding();
-
-        g.begin_tracking(b);
-        g.begin_tracking(UNTRACKED);
-        g.track_read(s);
-        g.end_tracking();
-        g.end_tracking();
-
-        assert!(subscribers_snapshot(&g, s).is_empty());
-    }
-
-    #[test]
-    fn nested_tracking_should_attribute_reads_to_innermost_binding() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        let outer = g.add_binding();
-        let inner = g.add_binding();
-
-        g.begin_tracking(outer);
-        g.begin_tracking(inner);
-        g.track_read(s);
-        g.end_tracking();
-        g.end_tracking();
-
-        assert_eq!(subscribers_snapshot(&g, s), vec![inner]);
-    }
-
-    #[test]
-    fn is_evaluating_is_true_only_while_a_binding_is_on_the_tracking_stack() {
-        let mut g = DepGraph::default();
-        let b = g.add_binding();
-
-        assert!(!g.is_evaluating(b));
-        g.begin_tracking(b);
-        assert!(g.is_evaluating(b));
-        g.end_tracking();
-        assert!(!g.is_evaluating(b));
-    }
-
-    #[test]
-    fn is_evaluating_detects_reentrant_nesting_of_the_same_binding() {
-        let mut g = DepGraph::default();
-        let b = g.add_binding();
-
-        g.begin_tracking(b);
-        // A reentrant call for the exact same binding (e.g. its own
-        // evaluation wrote a signal it also reads) must be detectable
-        // before a second `begin_tracking(b)` is even attempted.
-        assert!(g.is_evaluating(b));
-        g.end_tracking();
-    }
-
-    #[test]
-    fn multiple_bindings_should_all_subscribe_to_shared_signal() {
-        let mut g = DepGraph::default();
-        let s = g.add_signal();
-        let b1 = g.add_binding();
-        let b2 = g.add_binding();
-
-        g.begin_tracking(b1);
-        g.track_read(s);
-        g.end_tracking();
-        g.begin_tracking(b2);
-        g.track_read(s);
-        g.end_tracking();
-
-        assert_eq!(subscribers_snapshot(&g, s), vec![b1, b2]);
-    }
-}
-
-#[cfg(test)]
-mod performance_regressions {
-    use super::*;
-    #[test]
-    fn threshold_nested_untracked_and_dependency_removal() {
-        for n in [1,31,32,33,128] {
-            let mut graph=DepGraph::default();
-            let signals:Vec<_>=(0..n).map(|_|graph.add_signal()).collect();
-            let parent=graph.add_binding();let child=graph.add_binding();
-            graph.begin_tracking(parent);
-            for &s in &signals {graph.track_read(s);}
-            graph.begin_tracking(child);graph.track_read(signals[0]);graph.end_tracking();
-            for &s in signals.iter().rev(){graph.track_read(s);}
-            graph.end_tracking();
-            assert_eq!(graph.dependencies[parent],signals);
-            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![parent,child]);
-            let capacity=graph.dependencies[parent].capacity();
-            graph.begin_tracking(parent);graph.end_tracking();
-            assert!(graph.dependencies[parent].is_empty());
-            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![child]);
-            #[cfg(feature="perf-deps")]
-            assert_eq!(graph.dependencies[parent].capacity(),capacity);
-            let _=capacity;
-            graph.begin_tracking(UNTRACKED);graph.track_read(signals[0]);graph.end_tracking();
-            assert_eq!(graph.subscriber_snapshot(signals[0]).into_iter().collect::<Vec<_>>(),vec![child]);
+    /// Ids queued by a change, in order.
+    fn change(g: &mut DepGraph, signal: SignalId) -> Vec<BindingId> {
+        g.mark_changed(signal, &mut Vec::new());
+        let mut ids = Vec::new();
+        while let Some(next) = g.next_queued() {
+            ids.push(next.id);
+            g.settle(next.id);
         }
+        ids
+    }
+
+    #[test]
+    fn signal_ids_are_reused_only_after_being_removed() {
+        let mut g = DepGraph::default();
+        let (a, b) = (g.add_signal(), g.add_signal());
+        assert_ne!(a, b);
+        g.remove_signal(a);
+        assert_eq!(g.add_signal(), a);
+    }
+
+    #[test]
+    fn reads_outside_a_run_subscribe_nobody() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        g.track_read(s);
+        assert!(change(&mut g, s).is_empty());
+    }
+
+    #[test]
+    fn a_change_queues_every_reader_once_and_in_order() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let ids: Vec<_> = (0..40).map(|_| binding(&mut g, &[s, s]).id).collect();
+        assert_eq!(change(&mut g, s), ids);
+    }
+
+    #[test]
+    fn interleaved_repeated_reads_still_queue_once() {
+        let mut g = DepGraph::default();
+        let (s, other) = (g.add_signal(), g.add_signal());
+        let outer = g.add_binding(None, None);
+        g.begin_run(outer.id);
+        g.track_read(s);
+        let inner = binding(&mut g, &[s, other]);
+        g.track_read(s);
+        g.end_run(outer.id);
+        assert_eq!(change(&mut g, s), [outer.id, inner.id]);
+    }
+
+    #[test]
+    fn a_new_run_forgets_the_signals_it_no_longer_reads() {
+        let mut g = DepGraph::default();
+        let (a, b) = (g.add_signal(), g.add_signal());
+        let id = binding(&mut g, &[a]).id;
+        run(&mut g, id, &[b]);
+        assert!(change(&mut g, a).is_empty());
+        assert_eq!(change(&mut g, b), [id]);
+    }
+
+    #[test]
+    fn untracked_reads_do_not_subscribe_and_the_scope_ends() {
+        let mut g = DepGraph::default();
+        let (a, b) = (g.add_signal(), g.add_signal());
+        let id = g.add_binding(None, None).id;
+        g.begin_run(id);
+        g.begin_untracked();
+        g.track_read(a);
+        g.end_untracked();
+        g.track_read(b);
+        g.end_run(id);
+        assert!(change(&mut g, a).is_empty());
+        assert_eq!(change(&mut g, b), [id]);
+    }
+
+    #[test]
+    fn readers_of_a_memo_are_asked_to_check_and_direct_readers_are_dirty() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let (m, output) = memo(&mut g, &[s]);
+        let (through, both) = (binding(&mut g, &[output]), binding(&mut g, &[output, s]));
+        g.mark_changed(s, &mut Vec::new());
+        assert_eq!(g.state(m.id), State::Dirty);
+        assert_eq!(g.state(through.id), State::Check);
+        assert_eq!(g.state(both.id), State::Dirty);
+        assert_eq!(g.stale_memo(output), Some(m.id));
+        assert_eq!(g.memos_read(through.id), [output]);
+        // four paths or one, each reader is queued once
+        assert_eq!(g.next_queued().map(|b| b.id), Some(through.id));
+        assert_eq!(g.next_queued().map(|b| b.id), Some(both.id));
+        assert!(g.next_queued().is_none());
+    }
+
+    #[test]
+    fn a_running_binding_is_reported_instead_of_marked() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let id = g.add_binding(None, None).id;
+        g.begin_run(id);
+        g.track_read(s);
+        let mut reentrant = Vec::new();
+        g.mark_changed(s, &mut reentrant);
+        assert_eq!(reentrant, [id]);
+        assert_eq!(g.state(id), State::Clean);
+        assert!(g.next_queued().is_none());
+    }
+
+    #[test]
+    fn taking_what_a_binding_owns_silences_it_and_lists_the_innermost_first() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let parent = g.add_binding(None, None);
+        let child = g.add_binding(Some(parent.id), None);
+        let grandchild = g.add_binding(Some(child.id), None);
+        for b in [parent, child, grandchild] {
+            run(&mut g, b.id, &[s]);
+        }
+        assert_eq!(g.take_owned(parent.id), [grandchild.id, child.id]);
+        assert!(g.is_alive(parent) && !g.is_alive(child) && !g.is_alive(grandchild));
+        assert_eq!(change(&mut g, s), [parent.id]);
+    }
+
+    #[test]
+    fn a_reused_id_is_not_taken_for_the_binding_that_had_it() {
+        let mut g = DepGraph::default();
+        let (s, other) = (g.add_signal(), g.add_signal());
+        let old = binding(&mut g, &[s]);
+        g.mark_changed(s, &mut Vec::new()); // queued, and it dies before its turn
+        g.kill(old.id);
+        assert_ne!(g.add_binding(None, None).id, old.id, "the id may still be on the stack");
+        g.reap();
+        let new = binding(&mut g, &[other]);
+        assert_eq!(new.id, old.id);
+        assert!(!g.is_alive(old) && g.is_alive(new));
+        assert!(g.next_queued().is_none());
+        assert!(change(&mut g, s).is_empty());
+        assert_eq!(change(&mut g, other), [new.id]);
+    }
+
+    #[test]
+    fn stale_owners_come_outermost_first() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let a = binding(&mut g, &[s]);
+        let b = g.add_binding(Some(a.id), None);
+        let c = g.add_binding(Some(b.id), None);
+        run(&mut g, b.id, &[s]);
+        run(&mut g, c.id, &[s]);
+        g.mark_changed(s, &mut Vec::new());
+        assert_eq!(g.stale_owners(c.id), [a, b]);
+    }
+
+    #[test]
+    fn lists_do_not_grow_with_what_died() {
+        let mut g = DepGraph::default();
+        let s = g.add_signal();
+        let owner = g.add_binding(None, None);
+        for _ in 0..1000 {
+            let child = g.add_binding(Some(owner.id), None);
+            run(&mut g, child.id, &[s]);
+            g.kill(child.id);
+            g.reap();
+        }
+        assert!(g.signals[s].subscribers.len() <= MIN_COMPACT);
+        assert!(g.bindings[owner.id].owned.len() <= MIN_COMPACT);
+        assert_eq!(g.counts(), [1, 1]);
+        assert_eq!(g.bindings.len(), 2, "one id, used a thousand times");
     }
 }

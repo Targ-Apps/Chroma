@@ -5,34 +5,99 @@ use std::borrow::Cow;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::signals::{BindingTarget, create_binding, to_display_string};
+use crate::signals::{BindingTarget, create_binding};
+
+// The same DOM calls web-sys has, taking JS strings as they are: text that
+// came from JS would otherwise be decoded to Rust and encoded back.
+#[wasm_bindgen]
+extern "C" {
+    type Dom;
+
+    #[wasm_bindgen(method, catch, js_name = setAttribute)]
+    fn set_attribute(this: &Dom, name: &JsValue, value: &JsValue) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, js_name = removeAttribute)]
+    fn remove_attribute(this: &Dom, name: &JsValue);
+
+    #[wasm_bindgen(method, js_name = createTextNode)]
+    fn create_text_node(this: &Dom, text: &JsValue) -> web_sys::Text;
+
+    #[wasm_bindgen(method, setter, js_name = textContent)]
+    fn set_text_content(this: &Dom, text: &JsValue);
+}
+
+thread_local! {
+    static DOCUMENT: Option<web_sys::Document> = web_sys::window().and_then(|w| w.document());
+    /// Copied for every slot: one call instead of two.
+    static SLOT: Option<web_sys::Element> = DOCUMENT.with(|doc| {
+        let slot = doc.as_ref()?.create_element("span").ok()?;
+        slot.set_attribute("style", "display: contents").ok()?;
+        Some(slot)
+    });
+}
 
 pub fn document() -> Result<web_sys::Document, JsValue> {
-    web_sys::window()
-        .and_then(|w| w.document())
+    DOCUMENT
+        .with(Clone::clone)
         .ok_or_else(|| JsValue::from_str("chroma: no document available (are you running in a browser?)"))
 }
 
-/// Creates an HTML element with its props and children.
+/// A `<span>` that takes no part in the layout, to hold content that changes.
+pub fn create_slot() -> Result<web_sys::Element, JsValue> {
+    SLOT.with(|slot| match slot {
+        Some(slot) => slot.clone_node().map(JsCast::unchecked_into),
+        None => Err(JsValue::from_str("chroma: no document available (are you running in a browser?)")),
+    })
+}
+
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
+
+/// Tags that only exist in SVG: created as HTML they would never be painted.
+/// The ones both languages have (`a`, `title`, `style`, `script`) stay HTML.
+fn is_svg_tag(tag: &str) -> bool {
+    tag.starts_with("fe")
+        || matches!(
+            tag,
+            "svg" | "g" | "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse"
+                | "text" | "tspan" | "textPath" | "defs" | "use" | "symbol" | "marker" | "mask"
+                | "clipPath" | "pattern" | "linearGradient" | "radialGradient" | "stop" | "filter"
+                | "image" | "foreignObject" | "animate" | "animateTransform" | "animateMotion" | "set"
+        )
+}
+
+/// What holds the changing content of a parent: an HTML `<span>` inside an SVG would not be painted.
+fn slot_for(parent_tag: &str) -> Result<web_sys::Element, JsValue> {
+    let tag = match parent_tag {
+        "text" | "tspan" | "textPath" => "tspan",
+        "foreignObject" => return create_slot(),
+        tag if is_svg_tag(tag) => "g",
+        _ => return create_slot(),
+    };
+    document()?.create_element_ns(Some(SVG_NAMESPACE), tag)
+}
+
+/// Creates an HTML or SVG element with its props and children.
 pub fn create_element(
     tag: &str,
     props: &JsValue,
     children: &js_sys::Array,
 ) -> Result<web_sys::Element, JsValue> {
     let doc = document()?;
-    let element = doc.create_element(tag)?;
+    let element = if is_svg_tag(tag) {
+        doc.create_element_ns(Some(SVG_NAMESPACE), tag)?
+    } else {
+        doc.create_element(tag)?
+    };
 
     if props.is_object() {
-        for entry in js_sys::Object::entries(props.unchecked_ref()).iter() {
-            let pair: js_sys::Array = entry.unchecked_into();
-            let key = pair.get(0).as_string().unwrap_or_default();
-            let value = pair.get(1);
-            apply_prop(&element, &key, &value)?;
+        for name in js_sys::Object::keys(props.unchecked_ref::<js_sys::Object>()).iter() {
+            let value = js_sys::Reflect::get(props, &name)?;
+            apply_prop(&element, &name, &value)?;
         }
     }
 
     for child in children.iter() {
-        append_child_value(&doc, &element, &child)?;
+        append_child(&doc, &element, &child, tag)?;
     }
 
     Ok(element)
@@ -48,7 +113,8 @@ pub fn create_fragment(children: &js_sys::Array) -> Result<web_sys::DocumentFrag
     Ok(fragment)
 }
 
-fn apply_prop(element: &web_sys::Element, key: &str, value: &JsValue) -> Result<(), JsValue> {
+fn apply_prop(element: &web_sys::Element, name: &JsValue, value: &JsValue) -> Result<(), JsValue> {
+    let key = name.as_string().unwrap_or_default();
     // ref: delivers the freshly created node (useRef object or callback).
     if key == "ref" {
         if let Some(callback) = value.dyn_ref::<js_sys::Function>() {
@@ -59,23 +125,21 @@ fn apply_prop(element: &web_sys::Element, key: &str, value: &JsValue) -> Result<
         return Ok(());
     }
 
-    // Events: onClick, onInput, ... → listener for "click", "input", ...
-    if let Some(event) = key.strip_prefix("on")
-        && !event.is_empty()
-        && value.is_function()
-    {
-        let listener: &js_sys::Function = value.unchecked_ref();
-        element.add_event_listener_with_callback(dom_event_name(event).as_ref(), listener)?;
-        return Ok(());
-    }
-
-    // Function prop (non-event) → reactive attribute.
     if value.is_function() {
+        // Events: onClick, onInput, ... → listener for "click", "input", ...
+        if let Some(event) = key.strip_prefix("on")
+            && !event.is_empty()
+        {
+            let listener: &js_sys::Function = value.unchecked_ref();
+            element.add_event_listener_with_callback(dom_event_name(event).as_ref(), listener)?;
+            return Ok(());
+        }
+        // Any other function prop → reactive attribute.
         create_binding(
             value.clone().unchecked_into(),
             BindingTarget::Attribute {
                 element: element.clone(),
-                name: attribute_name_stored(key),
+                name: attribute_name(&key, name),
             },
         );
         return Ok(());
@@ -85,24 +149,38 @@ fn apply_prop(element: &web_sys::Element, key: &str, value: &JsValue) -> Result<
     if value.is_null() || value.is_undefined() || *value == JsValue::FALSE {
         return Ok(());
     }
-    element.set_attribute(attribute_name(key), &to_display_string(value))
+    element.unchecked_ref::<Dom>().set_attribute(&attribute_name(&key, name), &display_value(value))
 }
 
-/// DOM attribute name for one-off `set_attribute` calls (no allocation for most keys).
-fn attribute_name(key: &str) -> &str {
+/// DOM attribute for a prop: the name itself, or the one React-style names stand for.
+fn attribute_name(key: &str, name: &JsValue) -> JsValue {
     match key {
-        "className" => "class",
-        "htmlFor" => "for",
-        _ => key,
+        "className" => "class".into(),
+        "htmlFor" => "for".into(),
+        _ => name.clone(),
     }
 }
 
-/// Stored on the binding target (must own when aliasing React-style names).
-fn attribute_name_stored(key: &str) -> String {
-    match key {
-        "className" => "class".to_owned(),
-        "htmlFor" => "for".to_owned(),
-        _ => key.to_owned(),
+/// Dynamic attribute semantics: false/null/undefined remove it.
+pub fn set_dynamic_attribute(element: &web_sys::Element, name: &JsValue, value: &JsValue) {
+    let element: &Dom = element.unchecked_ref();
+    if value.is_null() || value.is_undefined() || *value == JsValue::FALSE {
+        element.remove_attribute(name);
+    } else if element.set_attribute(name, &display_value(value)).is_err() {
+        let name = name.as_string().unwrap_or_default();
+        crate::trace::log_error(&format!("chroma: failed to set attribute '{name}'"));
+    }
+}
+
+/// What the DOM shows for a value: nothing for null/undefined and JSON for an
+/// object. The DOM itself turns the rest into text, just like `String(value)`.
+fn display_value(value: &JsValue) -> JsValue {
+    if value.is_null() || value.is_undefined() {
+        JsValue::from_str("")
+    } else if value.is_object() {
+        js_sys::JSON::stringify(value).map(JsValue::from).unwrap_or_else(|_| JsValue::from_str(""))
+    } else {
+        value.clone()
     }
 }
 
@@ -117,24 +195,33 @@ fn dom_event_name(event: &str) -> Cow<'_, str> {
 
 /// Removes all children from a container node.
 pub fn clear_children(parent: &web_sys::Node) {
-    while let Some(child) = parent.first_child() {
-        parent.remove_child(&child).ok();
-    }
+    parent.unchecked_ref::<Dom>().set_text_content(&JsValue::from_str(""));
 }
 
-/// Replaces the content of a dynamic slot with the evaluated value.
-pub fn replace_slot_content(doc: &web_sys::Document, slot: &web_sys::Element, value: &JsValue) {
-    #[cfg(feature = "perf-dom")]
-    if (value.is_string() || value.as_f64().is_some()) && slot.child_nodes().length() == 1 {
-        if let Some(child) = slot.first_child() {
-            if child.node_type() == web_sys::Node::TEXT_NODE {
-                child.set_node_value(Some(&to_display_string(value)));
-                return;
-            }
-        }
+/// Replaces the content of a dynamic slot with the evaluated value, unless
+/// mounting it made `is_current` false.
+pub fn replace_slot_content(slot: &web_sys::Element, value: &JsValue, is_current: impl Fn() -> bool) {
+    // A text over whatever was there, the usual update, is a single call.
+    if value.is_string() || value.as_f64().is_some() {
+        slot.unchecked_ref::<Dom>().set_text_content(&display_value(value));
+        return;
     }
-    clear_children(slot);
-    append_child_value(doc, slot, value).ok();
+    if let Some(node) = value.dyn_ref::<web_sys::Node>() {
+        clear_children(slot);
+        slot.append_child(node).ok();
+        return;
+    }
+    let Ok(doc) = document() else {
+        return;
+    };
+    // Mounted aside first: the page changes once, and not at all if this is no longer what it should show.
+    let content = doc.create_document_fragment();
+    // (the tag name of an HTML element is in capitals: it never looks like one of SVG)
+    append_child(&doc, &content, value, &slot.tag_name()).ok();
+    if is_current() {
+        clear_children(slot);
+        slot.append_child(&content).ok();
+    }
 }
 
 /// Appends an arbitrary value as a child: nodes, text, reactive
@@ -144,6 +231,21 @@ pub fn append_child_value(
     parent: &web_sys::Node,
     child: &JsValue,
 ) -> Result<(), JsValue> {
+    append_child(doc, parent, child, "")
+}
+
+/// `parent_tag` is the tag the child ends up in, which decides what its slots are made of.
+fn append_child(
+    doc: &web_sys::Document,
+    parent: &web_sys::Node,
+    child: &JsValue,
+    parent_tag: &str,
+) -> Result<(), JsValue> {
+    if child.is_string() {
+        parent.append_child(&doc.unchecked_ref::<Dom>().create_text_node(child))?;
+        return Ok(());
+    }
+
     // null/undefined/booleans render nothing.
     if child.is_null() || child.is_undefined() || child.as_bool().is_some() {
         return Ok(());
@@ -156,8 +258,7 @@ pub fn append_child_value(
 
     if child.is_function() {
         // Reactive child: slot with a binding that accepts DOM nodes or text.
-        let slot = doc.create_element("span")?;
-        slot.set_attribute("style", "display: contents")?;
+        let slot = slot_for(parent_tag)?;
         parent.append_child(&slot)?;
         create_binding(
             child.clone().unchecked_into(),
@@ -169,13 +270,12 @@ pub fn append_child_value(
     if js_sys::Array::is_array(child) {
         let items: &js_sys::Array = child.unchecked_ref();
         for item in items.iter() {
-            append_child_value(doc, parent, &item)?;
+            append_child(doc, parent, &item, parent_tag)?;
         }
         return Ok(());
     }
 
-    let text = doc.create_text_node(&to_display_string(child));
-    parent.append_child(&text)?;
+    parent.append_child(&doc.unchecked_ref::<Dom>().create_text_node(&display_value(child)))?;
     Ok(())
 }
 
@@ -321,5 +421,85 @@ mod tests {
         assert_eq!(parent.text_content().as_deref(), Some("1"));
         write_signal(id, JsValue::from_f64(2.0));
         assert_eq!(parent.text_content().as_deref(), Some("2"));
+    }
+
+    #[wasm_bindgen_test]
+    fn svg_tags_and_their_changing_content_are_created_as_svg() {
+        let shown = create_signal(JsValue::from_f64(4.0));
+        let radius: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || read_signal(shown))
+            .into_js_value()
+            .unchecked_into();
+        let content: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || {
+            let circle = create_element("circle", &JsValue::UNDEFINED, &js_sys::Array::new()).unwrap();
+            read_signal(shown);
+            js_sys::Array::of1(&circle).into()
+        })
+        .into_js_value()
+        .unchecked_into();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"viewBox".into(), &"0 0 8 8".into()).unwrap();
+        let label = create_element("text", &JsValue::UNDEFINED, &js_sys::Array::of1(&radius)).unwrap();
+        let svg = create_element("svg", &props.into(), &js_sys::Array::of2(&content, &label)).unwrap();
+
+        assert_eq!(svg.outer_html(), "<svg viewBox=\"0 0 8 8\"><g><circle></circle></g><text><tspan>4</tspan></text></svg>");
+        for tag in ["g", "circle", "tspan"] {
+            let node = svg.query_selector(tag).unwrap().unwrap();
+            assert_eq!(node.namespace_uri().as_deref(), Some(SVG_NAMESPACE), "{tag}");
+        }
+        write_signal(shown, JsValue::from_f64(5.0));
+        assert_eq!(label.text_content().as_deref(), Some("5"));
+
+        let inside = create_element("foreignObject", &JsValue::UNDEFINED, &js_sys::Array::of1(&create_slot().unwrap())).unwrap();
+        assert_eq!(inside.first_element_child().unwrap().tag_name(), "SPAN");
+    }
+
+    #[wasm_bindgen_test]
+    fn a_slot_goes_from_text_to_nodes_to_nothing_and_back() {
+        let id = create_signal("text".into());
+        let doc = document().unwrap();
+        let parent = doc.create_element("p").unwrap();
+        let getter: js_sys::Function = Closure::<dyn Fn() -> JsValue>::new(move || read_signal(id))
+            .into_js_value()
+            .unchecked_into();
+        append_child_value(&doc, &parent, &getter.into()).unwrap();
+
+        let node = doc.create_element("b").unwrap();
+        node.set_text_content(Some("node"));
+        let list = js_sys::Array::of2(&"one ".into(), &doc.create_element("i").unwrap());
+        for (value, html) in [
+            (node.into(), "<b>node</b>"),
+            (list.into(), "one <i></i>"),
+            (JsValue::NULL, ""),
+            ("".into(), ""),
+            (JsValue::from_f64(2.0), "2"),
+        ] {
+            write_signal(id, value);
+            assert_eq!(parent.first_element_child().unwrap().inner_html(), html);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn values_are_shown_the_way_javascript_writes_them() {
+        let doc = document().unwrap();
+        let object = js_sys::Object::new();
+        js_sys::Reflect::set(&object, &"a".into(), &1.into()).unwrap();
+        for (value, text) in [
+            (JsValue::from_f64(3.5), "3.5"),
+            (JsValue::from_f64(-0.0), "0"),
+            (JsValue::from_f64(1e21), "1e+21"),
+            (JsValue::from_f64(f64::INFINITY), "Infinity"),
+            (object.into(), r#"{"a":1}"#),
+            (JsValue::NULL, ""),
+            (JsValue::TRUE, ""),
+        ] {
+            let parent = doc.create_element("p").unwrap();
+            append_child_value(&doc, &parent, &value).unwrap();
+            assert_eq!(parent.text_content().unwrap(), text);
+        }
+        let input = doc.create_element("input").unwrap();
+        for (value, shown) in [(JsValue::TRUE, Some("true")), (JsValue::from_f64(2.0), Some("2")), (JsValue::FALSE, None)] {
+            set_dynamic_attribute(&input, &"disabled".into(), &value);
+            assert_eq!(input.get_attribute("disabled").as_deref(), shown);
+        }
     }
 }

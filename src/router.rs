@@ -61,73 +61,11 @@ use crate::signals::{self, BindingTarget};
 
 // --- Route pattern matching (pure — no JsValue, testable with `cargo test`) --
 
-#[cfg(any(test, not(feature = "perf-route-stream")))]
-#[derive(Debug, PartialEq, Eq, Clone)]
-enum Segment {
-    Static(String),
-    Param(String),
-    /// `*rest` — swallows every remaining segment (must be last).
-    Wildcard(String),
-}
-
-#[cfg(any(test, not(feature = "perf-route-stream")))]
-fn parse_pattern(pattern: &str) -> Vec<Segment> {
-    pattern
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if let Some(name) = s.strip_prefix(':') {
-                Segment::Param(name.to_owned())
-            } else if let Some(name) = s.strip_prefix('*') {
-                Segment::Wildcard(if name.is_empty() { "wildcard".to_owned() } else { name.to_owned() })
-            } else {
-                Segment::Static(s.to_owned())
-            }
-        })
-        .collect()
-}
-
-#[cfg(any(test, not(feature = "perf-route-stream")))]
-fn split_path_segments(path: &str) -> Vec<&str> {
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect()
-}
-
-#[cfg(any(test, not(feature = "perf-route-stream")))]
 /// Matches `path` against a route `pattern` (`/apps/:id`, `/files/*rest`),
-/// returning the extracted params or `None` when it does not match. Any
-/// query string or hash on `path` is ignored.
-fn match_path_base(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
-    let segments = parse_pattern(pattern);
-    let parts = split_path_segments(path);
-
-    let mut params = HashMap::new();
-    let mut i = 0;
-    for segment in &segments {
-        match segment {
-            Segment::Wildcard(name) => {
-                params.insert(name.clone(), parts.get(i..).unwrap_or(&[]).join("/"));
-                return Some(params);
-            }
-            Segment::Param(name) => {
-                let value = *parts.get(i)?;
-                params.insert(name.clone(), value.to_owned());
-                i += 1;
-            }
-            Segment::Static(expected) => {
-                if parts.get(i).copied() != Some(expected.as_str()) {
-                    return None;
-                }
-                i += 1;
-            }
-        }
-    }
-    if i == parts.len() { Some(params) } else { None }
-}
-
-#[cfg(any(test, feature = "perf-route-stream"))]
-fn match_path_stream(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
+/// returning the extracted params or `None` when it does not match. `*rest`
+/// takes every remaining segment (it must be last). Any query string or hash
+/// on `path` is ignored.
+fn match_path(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
     let path = path.split(['?', '#']).next().unwrap_or("");
     let mut parts = path.trim_matches('/').split('/').filter(|s| !s.is_empty());
     let mut params = HashMap::new();
@@ -142,15 +80,9 @@ fn match_path_stream(pattern: &str, path: &str) -> Option<HashMap<String, String
             return None;
         }
     }
-    if parts.next().is_none() { Some(params) } else { None }
+    parts.next().is_none().then_some(params)
 }
 
-fn match_path(pattern: &str, path: &str) -> Option<HashMap<String, String>> {
-    #[cfg(feature = "perf-route-stream")]
-    { match_path_stream(pattern, path) }
-    #[cfg(not(feature = "perf-route-stream"))]
-    { match_path_base(pattern, path) }
-}
 /// Percent-decodes a `application/x-www-form-urlencoded` component. Works
 /// on raw bytes (never slices a `&str`) so malformed input cannot panic on
 /// a char-boundary.
@@ -365,7 +297,7 @@ fn render_matched_view(doc: &web_sys::Document, slot: &web_sys::Element, routes:
     js_sys::Reflect::set(&props, &"query".into(), &get(matched_obj, "query")).ok();
     js_sys::Reflect::set(&props, &"path".into(), &get(matched_obj, "path")).ok();
 
-    let _frame = crate::trace::push(crate::trace::function_name(&component));
+    let _frame = crate::trace::push(&component);
     match component.call1(&JsValue::NULL, &props.into()) {
         Ok(node) => {
             crate::dom::append_child_value(doc, slot, &node).ok();
@@ -761,14 +693,5 @@ mod wasm_tests {
 
         let params: js_sys::Object = get(&matched, "params").unchecked_into();
         assert_eq!(get(&params, "id").as_string(), Some("5".into()));
-    }
-
-    #[test]
-    fn stream_matcher_preserves_route_contract() {
-        let patterns = ["", "/", "//a///:id/", "/a/*rest", "/*", "/:x/:x", "/a/*rest/ignored", "/\u{e9}/:id", "/\u{1f4a1}", "/a/:", "/:x/*rest"];
-        let paths = ["", "/", "//", "/a", "/a/", "/a/b", "//a///b/c/", "/a/b?q=1#h", "/\u{e9}/\u{1f4a1}", "/\u{1f4a1}", "/a/%20", "/a?b/c"];
-        for pattern in patterns { for path in paths {
-            assert_eq!(match_path_stream(pattern, path), match_path_base(pattern, path), "{pattern} {path}");
-        }}
     }
 }

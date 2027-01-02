@@ -3,7 +3,7 @@
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
-use crate::signals;
+use crate::signals::{self, OwnedSignal};
 
 /// Returns `[getter, setter]`.
 ///
@@ -11,11 +11,12 @@ use crate::signals;
 /// the setter re-runs only the bindings that depend on the signal.
 #[wasm_bindgen(js_name = hookState)]
 pub fn hook_state(initial: JsValue) -> js_sys::Array {
-    let id = signals::create_signal(initial);
+    let signal = OwnedSignal::new(initial);
+    let id = signal.id();
 
-    let getter =
-        Closure::<dyn Fn() -> JsValue>::new(move || signals::read_signal(id)).into_js_value();
+    let getter = signals::getter(signal.clone());
     let setter = Closure::<dyn Fn(JsValue)>::new(move |value: JsValue| {
+        let _ = &signal; // the setter keeps it alive too
         let next = if let Some(updater) = value.dyn_ref::<js_sys::Function>() {
             let current = signals::peek_signal(id);
             updater

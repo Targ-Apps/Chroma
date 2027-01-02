@@ -4,18 +4,16 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 use super::reactive_expr;
-use crate::signals::{self, BindingTarget};
+use crate::signals;
 
 /// Reactive side effect. The first run is deferred to a microtask (after the
 /// component mounts); subsequent runs are synchronous when a dependency
-/// changes. If it returns a function, it is used as a cleanup before each
-/// re-run.
+/// changes. If it returns a function, it is called before each re-run and when
+/// the component that created the effect is replaced.
 #[wasm_bindgen(js_name = useEffect)]
 pub fn hook_effect(effect: js_sys::Function, deps: JsValue) -> Result<(), JsValue> {
-    let expr = reactive_expr(effect, &deps);
-    let cb = Closure::once_into_js(move || {
-        signals::create_binding(expr, BindingTarget::Effect);
-    });
+    let effect = signals::create_effect(reactive_expr(effect, &deps));
+    let cb = Closure::once_into_js(move || signals::run_effect(effect));
     web_sys::window()
         .ok_or_else(|| JsValue::from_str("chroma: no window available"))?
         .queue_microtask(cb.unchecked_ref());

@@ -3,15 +3,15 @@
 use wasm_bindgen::prelude::*;
 
 use super::reactive_expr;
-use crate::signals::{self, BindingTarget};
+use crate::signals::{self, BindingTarget, OwnedSignal};
 
-/// Cached derived value. Returns a reactive getter: the computation re-runs
-/// only when its dependencies change, not on every read.
+/// Cached derived value. Returns a reactive getter: after its dependencies
+/// change, the computation runs again the next time somebody reads it.
 #[wasm_bindgen(js_name = useMemo)]
 pub fn hook_memo(calc: js_sys::Function, deps: JsValue) -> JsValue {
-    let signal = signals::create_signal(JsValue::UNDEFINED);
-    signals::create_binding(reactive_expr(calc, &deps), BindingTarget::Memo(signal));
-    Closure::<dyn Fn() -> JsValue>::new(move || signals::read_signal(signal)).into_js_value()
+    let signal = OwnedSignal::new(JsValue::UNDEFINED);
+    signals::create_binding(reactive_expr(calc, &deps), BindingTarget::Memo(signal.clone()));
+    signals::getter(signal)
 }
 
 #[cfg(test)]

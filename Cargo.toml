@@ -1,6 +1,6 @@
 [package]
 name = "chroma"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 description = "Fine-grained reactive web framework whose engine runs on Rust and WebAssembly."
 license = "GPL-3.0-or-later"
@@ -34,12 +34,8 @@ wasm-bindgen-test = "0.3"
 wasm-bindgen-futures = "0.4"
 
 [features]
+# Exports `perfRuntimeCounts()`: signals and bindings in use, to look for leaks.
 perf-probe = []
-perf-active = []
-perf-route-stream = []
-perf-deps = []
-perf-dom = []
-perf-snapshot = []
 
 [profile.release]
 opt-level = "s"

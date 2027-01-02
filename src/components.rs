@@ -6,9 +6,10 @@
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
-use crate::dom::{append_child_value, clear_children, document};
-use crate::signals::{self, BindingTarget};
+use crate::dom::{append_child_value, clear_children, create_slot, document};
+use crate::signals::{self, BindingTarget, Scope};
 
 /// JavaScript truthiness for numbers: `0`, `-0` and `NaN` are falsy.
 fn number_is_truthy(n: f64) -> bool {
@@ -72,20 +73,233 @@ fn keyed_item_key(
             item,
             &JsValue::from_f64(index as f64),
         )
-    } else if let Some(field) = key_prop.as_string() {
-        js_sys::Reflect::get(item, &field.into())
+    } else if key_prop.is_string() {
+        js_sys::Reflect::get(item, key_prop)
     } else {
         Err(JsValue::from_str("For key must be a function or field name"))
     }
 }
 
-struct KeyedItem {
-    key: Option<JsValue>,
-    wrapper: web_sys::Element,
+/// A key read once into Rust, so that comparing keys does not go through JS.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Text(String),
+    /// Bits of the number: like `Object.is`, tells `0` from `-0` and finds `NaN`.
+    Number(u64),
+    /// Any other value: position in [`KeyTable::others`].
+    Other(usize),
+    /// The key could not be read: equal to nothing, this item is always drawn again.
+    Missing,
 }
 
-fn same_key(left: &JsValue, right: &JsValue) -> bool {
-    js_sys::Object::is(left, right)
+/// Keys that are not text or numbers (objects, `null`...), compared with `Object.is`.
+#[derive(Default)]
+struct KeyTable {
+    others: Vec<JsValue>,
+}
+
+impl KeyTable {
+    fn key(&mut self, value: JsValue) -> Key {
+        if let Some(text) = value.as_string() {
+            return Key::Text(text);
+        }
+        if let Some(number) = value.as_f64() {
+            return Key::Number(if number.is_nan() { f64::NAN.to_bits() } else { number.to_bits() });
+        }
+        let known = self.others.iter().position(|other| js_sys::Object::is(other, &value));
+        Key::Other(known.unwrap_or_else(|| {
+            self.others.push(value);
+            self.others.len() - 1
+        }))
+    }
+}
+
+struct KeyedItem {
+    key: Key,
+    wrapper: web_sys::Element,
+    scope: Scope,
+}
+
+/// For each new item, the old one whose node it takes: same key, and the n-th
+/// of a repeated key takes the n-th.
+fn match_keys(old: &[Key], new: &[Key]) -> Vec<Option<usize>> {
+    let same = |a: &Key, b: &Key| a == b && *a != Key::Missing;
+    let mut sources = vec![None; new.len()];
+    // Most changes touch one place of the list: what is equal at both ends needs no map.
+    let start = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+    for (index, source) in sources.iter_mut().enumerate().take(start) {
+        *source = Some(index);
+    }
+    for back in 1..=end {
+        sources[new.len() - back] = Some(old.len() - back);
+    }
+    let (old_end, new_end) = (old.len() - end, new.len() - end);
+    if start < old_end && start < new_end {
+        // key -> first position left; `next` chains the repeated ones
+        let mut first: HashMap<&Key, usize> = HashMap::with_capacity(old_end - start);
+        let mut next = vec![usize::MAX; old.len()];
+        for index in (start..old_end).rev() {
+            if old[index] != Key::Missing
+                && let Some(later) = first.insert(&old[index], index)
+            {
+                next[index] = later;
+            }
+        }
+        for index in start..new_end {
+            if let Some(position) = first.get_mut(&new[index])
+                && *position != usize::MAX
+            {
+                sources[index] = Some(*position);
+                *position = next[*position];
+            }
+        }
+    }
+    sources
+}
+
+/// Which items can stay where they are: the longest run of them that keeps its
+/// order. Moving only the others is the least the DOM can be asked to do.
+fn in_place(sources: &[Option<usize>]) -> Vec<bool> {
+    let mut stay = vec![false; sources.len()];
+    // tails[n]: the item that ends the best run of length n + 1 so far
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; sources.len()];
+    for (index, source) in sources.iter().enumerate() {
+        let Some(source) = source else {
+            continue;
+        };
+        let length = tails.partition_point(|&tail| sources[tail].is_some_and(|s| s < *source));
+        if length > 0 {
+            previous[index] = tails[length - 1];
+        }
+        if length == tails.len() {
+            tails.push(index);
+        } else {
+            tails[length] = index;
+        }
+    }
+    let mut last = tails.last().copied().unwrap_or(usize::MAX);
+    while last != usize::MAX {
+        stay[last] = true;
+        last = previous[last];
+    }
+    stay
+}
+
+/// Draws one item into `parent`; an error is logged and leaves the item empty.
+fn render_item(doc: &web_sys::Document, parent: &web_sys::Node, render_fn: &js_sys::Function, item: &JsValue, index: usize) {
+    match render_fn.call1(&JsValue::NULL, item) {
+        Ok(node) => {
+            if let Err(err) = append_child_value(doc, parent, &node) {
+                crate::trace::log_error_with("chroma: error appending a For item:", &err);
+            }
+        }
+        Err(err) => {
+            let debug = js_sys::Reflect::get(&js_sys::global(), &"__CHROMA_DEBUG__".into())
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            crate::trace::log_error_with(&for_item_error_message(index, item, debug), &err);
+        }
+    }
+}
+
+/// A list with `key`: what is on screen and the scope that owns it.
+struct KeyedList {
+    slot: web_sys::Element,
+    scope: Scope,
+    keys: KeyTable,
+    items: Vec<KeyedItem>,
+}
+
+impl KeyedList {
+    fn clear(&mut self) {
+        clear_children(&self.slot);
+        self.scope.clear();
+        self.items.clear();
+        self.keys = KeyTable::default();
+    }
+
+    fn update(&mut self, key_prop: &JsValue, render_fn: &js_sys::Function, values: &js_sys::Array) -> Result<(), JsValue> {
+        let doc = document()?;
+        let values = values.to_vec();
+        let mut new_keys = Vec::with_capacity(values.len());
+        for (index, value) in values.iter().enumerate() {
+            new_keys.push(match keyed_item_key(key_prop, value, index) {
+                Ok(key) => self.keys.key(key),
+                Err(err) => {
+                    crate::trace::log_error_with("chroma: error resolving a For key:", &err);
+                    Key::Missing
+                }
+            });
+        }
+        let old_keys: Vec<Key> = self.items.iter().map(|item| item.key.clone()).collect();
+        let sources = match_keys(&old_keys, &new_keys);
+        if sources.iter().all(Option::is_none) {
+            self.clear();
+            // `clear` forgot the keys that are not text or numbers: read them again
+            for (key, (index, value)) in new_keys.iter_mut().zip(values.iter().enumerate()) {
+                if matches!(key, Key::Other(_))
+                    && let Ok(value) = keyed_item_key(key_prop, value, index)
+                {
+                    *key = self.keys.key(value);
+                }
+            }
+        }
+
+        let mut old: Vec<Option<KeyedItem>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
+        let mut kept = vec![false; old.len()];
+        for source in sources.iter().flatten() {
+            kept[*source] = true;
+        }
+        for (item, _) in old.iter_mut().zip(&kept).filter(|(_, kept)| !**kept) {
+            if let Some(item) = item.take() {
+                item.wrapper.remove();
+                item.scope.dispose();
+            }
+        }
+
+        let stay = in_place(&sources);
+        let mut items = Vec::with_capacity(new_keys.len());
+        for (index, (key, source)) in new_keys.into_iter().zip(&sources).enumerate() {
+            if let Some(item) = source.and_then(|source| old[source].take()) {
+                items.push(item);
+                continue;
+            }
+            let wrapper = create_slot()?;
+            let scope = self.scope.child();
+            scope.run(|| render_item(&doc, &wrapper, render_fn, &values[index], index));
+            items.push(KeyedItem { key, wrapper, scope });
+        }
+
+        // Left to right, new neighbours travel together in a fragment.
+        let mut end = items.len();
+        let mut anchor: Option<web_sys::Node> = None;
+        while end > 0 {
+            let index = end - 1;
+            if stay[index] {
+                anchor = Some(items[index].wrapper.clone().into());
+                end = index;
+                continue;
+            }
+            let start = (0..index).rev().take_while(|&i| !stay[i]).last().unwrap_or(index);
+            let group: web_sys::Node = if end - start == 1 {
+                items[index].wrapper.clone().into()
+            } else {
+                let group = doc.create_document_fragment();
+                for item in &items[start..end] {
+                    group.append_child(&item.wrapper)?;
+                }
+                group.into()
+            };
+            self.slot.insert_before(&group, anchor.as_ref())?;
+            anchor = Some(items[start].wrapper.clone().into());
+            end = start;
+        }
+        self.items = items;
+        Ok(())
+    }
 }
 
 /// Conditional rendering: `e(Show, { when: getter, fallback: () => ... }, () => ...)`.
@@ -171,135 +385,60 @@ pub fn for_each(props: JsValue) -> Result<JsValue, JsValue> {
         ));
     };
 
-    let doc = document()?;
-    let container = doc.create_element("span")?;
-    container.set_attribute("style", "display: contents")?;
+    let container = create_slot()?;
     let key_prop = js_sys::Reflect::get(props, &"key".into()).unwrap_or(JsValue::UNDEFINED);
-    let keyed = !key_prop.is_undefined();
-    let previous = RefCell::new(Vec::<KeyedItem>::new());
+    let read = move || each_fn.call0(&JsValue::NULL).unwrap_or(JsValue::UNDEFINED);
 
-    let slot = container.clone();
-    signals::create_binding(
-        Closure::<dyn Fn() -> JsValue>::new(move || {
-            let items = each_fn.call0(&JsValue::NULL).unwrap_or(JsValue::UNDEFINED);
+    let update: Box<dyn Fn()> = if key_prop.is_undefined() {
+        let slot = container.clone();
+        // The items belong to this binding: every run replaces them all.
+        Box::new(move || {
+            let items = read();
             signals::untracked(|| {
-                if let Some(arr) = items.dyn_ref::<js_sys::Array>() {
-                    if keyed {
-                        let old_items = std::mem::take(&mut *previous.borrow_mut());
-                        let mut used = vec![false; old_items.len()];
-                        let mut next_items = Vec::with_capacity(arr.length() as usize);
-
-                        for (index, item) in arr.iter().enumerate() {
-                            let key = match keyed_item_key(&key_prop, &item, index) {
-                                Ok(key) => Some(key),
-                                Err(err) => {
-                                    crate::trace::log_error_with("chroma: error resolving a For key:", &err);
-                                    None
-                                }
-                            };
-                            let old_index = key.as_ref().and_then(|key| {
-                                old_items.iter().enumerate().find_map(|(old_index, old)| {
-                                    (!used[old_index]
-                                        && old.key.as_ref().is_some_and(|old_key| same_key(old_key, key)))
-                                        .then_some(old_index)
-                                })
-                            });
-
-                            let wrapper = if let Some(old_index) = old_index {
-                                used[old_index] = true;
-                                old_items[old_index].wrapper.clone()
-                            } else {
-                                let wrapper = match doc.create_element("span") {
-                                    Ok(wrapper) => wrapper,
-                                    Err(err) => {
-                                        crate::trace::log_error_with("chroma: error creating a For item:", &err);
-                                        continue;
-                                    }
-                                };
-                                if let Err(err) = wrapper.set_attribute("style", "display: contents") {
-                                    crate::trace::log_error_with("chroma: error preparing a For item:", &err);
-                                    continue;
-                                }
-                                match render_fn.call1(&JsValue::NULL, &item) {
-                                    Ok(node) => {
-                                        if let Err(err) = append_child_value(&doc, &wrapper, &node) {
-                                            crate::trace::log_error_with("chroma: error appending a For item:", &err);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let debug = js_sys::Reflect::get(
-                                            &js_sys::global(),
-                                            &"__CHROMA_DEBUG__".into(),
-                                        )
-                                        .ok()
-                                        .and_then(|value| value.as_bool())
-                                        .unwrap_or(false);
-                                        let message = for_item_error_message(index, &item, debug);
-                                        crate::trace::log_error_with(&message, &err);
-                                    }
-                                }
-                                wrapper
-                            };
-                            next_items.push(KeyedItem { key, wrapper });
-                        }
-
-                        for (index, old) in old_items.iter().enumerate() {
-                            if !used[index] {
-                                slot.remove_child(&old.wrapper).ok();
-                            }
-                        }
-                        let mut anchor: Option<web_sys::Node> = None;
-                        for item in next_items.iter().rev() {
-                            let current: web_sys::Node = item.wrapper.clone().into();
-                            // A new wrapper has no parent and no next sibling either: it must
-                            // be inserted, not taken as the last child already in place.
-                            let in_slot = current
-                                .parent_node()
-                                .is_some_and(|parent| parent.is_same_node(Some(slot.as_ref())));
-                            let already_before_anchor = in_slot
-                                && match (&anchor, current.next_sibling()) {
-                                    (Some(anchor), Some(next)) => next.is_same_node(Some(anchor)),
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                            if !already_before_anchor
-                                && let Err(err) = slot.insert_before(&current, anchor.as_ref())
-                            {
-                                crate::trace::log_error_with("chroma: error ordering For items:", &err);
-                            }
-                            anchor = Some(current);
-                        }
-                        *previous.borrow_mut() = next_items;
-                    } else {
-                        clear_children(&slot);
-                        for (index, item) in arr.iter().enumerate() {
-                            match render_fn.call1(&JsValue::NULL, &item) {
-                                Ok(node) => {
-                                    if let Err(err) = append_child_value(&doc, &slot, &node) {
-                                        crate::trace::log_error_with("chroma: error appending a For item:", &err);
-                                    }
-                                }
-                                Err(err) => {
-                                    let debug = js_sys::Reflect::get(
-                                        &js_sys::global(),
-                                        &"__CHROMA_DEBUG__".into(),
-                                    )
-                                    .ok()
-                                    .and_then(|value| value.as_bool())
-                                    .unwrap_or(false);
-                                    let message = for_item_error_message(index, &item, debug);
-                                    crate::trace::log_error_with(&message, &err);
-                                }
-                            }
+                let Some(items) = items.dyn_ref::<js_sys::Array>() else {
+                    return clear_children(&slot);
+                };
+                let Ok(doc) = document() else {
+                    return;
+                };
+                let content = doc.create_document_fragment();
+                for (index, item) in items.iter().enumerate() {
+                    render_item(&doc, &content, &render_fn, &item, index);
+                }
+                clear_children(&slot);
+                slot.append_child(&content).ok();
+            });
+        })
+    } else {
+        // The items outlive a run, so they belong to a scope next to the binding.
+        let list = RefCell::new(KeyedList {
+            slot: container.clone(),
+            scope: signals::create_scope(),
+            keys: KeyTable::default(),
+            items: Vec::new(),
+        });
+        Box::new(move || {
+            let items = read();
+            signals::untracked(|| {
+                // An item that changes the list while it is drawn would find it half done.
+                let Ok(mut list) = list.try_borrow_mut() else {
+                    crate::trace::log_error("chroma: a For item changed the list it is being drawn in; the change was skipped");
+                    return;
+                };
+                match items.dyn_ref::<js_sys::Array>() {
+                    Some(items) => {
+                        if let Err(err) = list.update(&key_prop, &render_fn, items) {
+                            crate::trace::log_error_with("chroma: error ordering For items:", &err);
                         }
                     }
-                } else if keyed {
-                    clear_children(&slot);
-                    previous.borrow_mut().clear();
-                } else {
-                    clear_children(&slot);
+                    None => list.clear(),
                 }
             });
+        })
+    };
+    signals::create_binding(
+        Closure::<dyn Fn() -> JsValue>::new(move || {
+            update();
             JsValue::UNDEFINED
         })
         .into_js_value()
@@ -619,5 +758,119 @@ mod tests {
         assert!(!js_truthy(&JsValue::FALSE));
         assert!(js_truthy(&JsValue::from_f64(1.0)));
         assert!(js_truthy(&JsValue::from_str("a")));
+    }
+
+    fn texts(keys: &[&str]) -> Vec<Key> {
+        keys.iter().map(|key| if key.is_empty() { Key::Missing } else { Key::Text((*key).into()) }).collect()
+    }
+
+    #[test]
+    fn keys_match_by_order_of_appearance() {
+        let sources = |old: &[&str], new: &[&str]| match_keys(&texts(old), &texts(new));
+        assert_eq!(sources(&[], &["a"]), [None]);
+        assert_eq!(sources(&["a", "b", "c"], &["a", "x", "b", "c"]), [Some(0), None, Some(1), Some(2)]);
+        assert_eq!(sources(&["a", "b", "c"], &["c", "b", "a"]), [Some(2), Some(1), Some(0)]);
+        assert_eq!(sources(&["s", "s"], &["s", "o", "s"]), [Some(0), None, Some(1)]);
+        assert_eq!(sources(&["x", "s", "s", "y"], &["y", "s", "s", "s"]), [Some(3), Some(1), Some(2), None]);
+        assert_eq!(sources(&["", "a"], &["", "a"]), [None, Some(1)], "a key that failed matches nothing");
+    }
+
+    #[test]
+    fn only_the_items_out_of_order_move() {
+        let moved = |sources: &[Option<usize>]| in_place(sources).iter().filter(|stay| !**stay).count();
+        assert_eq!(moved(&[Some(0), Some(1), Some(2)]), 0);
+        assert_eq!(moved(&[Some(3), Some(0), Some(1), Some(2)]), 1);
+        assert_eq!(moved(&[Some(0), Some(8), Some(2), Some(3), Some(1), Some(9)]), 2);
+        assert_eq!(moved(&[None, Some(0), None]), 2);
+        assert!(in_place(&[]).is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    fn keyed_lists_end_in_the_right_order_whatever_the_change() {
+        let items = create_signal(js_sys::Array::new().into());
+        let root = keyed_for(items, true);
+        let mut seed = 11u64;
+        let mut random = |below: u64| {
+            seed = seed * 16807 % 2_147_483_647;
+            seed % below
+        };
+        for _ in 0..200 {
+            let mut ids: Vec<u64> = (0..12).collect();
+            for i in (1..ids.len()).rev() {
+                ids.swap(i, random(i as u64 + 1) as usize);
+            }
+            ids.truncate(random(13) as usize);
+            let expected: Vec<String> = ids.iter().map(u64::to_string).collect();
+            write_signal(items, expected.iter().map(|id| keyed_item(id)).collect::<js_sys::Array>().into());
+            let shown: Vec<String> = input_nodes(&root).iter().map(|n| n.get_attribute("data-id").unwrap()).collect();
+            assert_eq!(shown, expected);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn object_keys_keep_their_node() {
+        let (a, b): (JsValue, JsValue) = (js_sys::Object::new().into(), js_sys::Object::new().into());
+        let items = create_signal(js_sys::Array::of2(&a, &b).into());
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        let itself = Closure::<dyn Fn(JsValue) -> JsValue>::new(|item| item).into_js_value();
+        js_sys::Reflect::set(&props, &"key".into(), &itself).unwrap();
+        let input = Closure::<dyn Fn() -> JsValue>::new(|| document().unwrap().create_element("input").unwrap().into()).into_js_value();
+        js_sys::Reflect::set(&props, &"children".into(), &input).unwrap();
+        let root: web_sys::Element = for_each(props.into()).unwrap().unchecked_into();
+        let before = input_nodes(&root);
+        write_signal(items, js_sys::Array::of2(&b, &a).into());
+        let after = input_nodes(&root);
+        assert!(after[0].is_same_node(Some(&before[1])) && after[1].is_same_node(Some(&before[0])));
+    }
+
+    /// A list whose items read `shared` and count their runs and cleanups.
+    fn counted_list(items: crate::graph::SignalId, shared: crate::graph::SignalId, keyed: bool) -> std::rc::Rc<std::cell::Cell<[u32; 2]>> {
+        let counts = std::rc::Rc::new(std::cell::Cell::new([0, 0]));
+        let c = counts.clone();
+        let props = js_sys::Object::new();
+        js_sys::Reflect::set(&props, &"each".into(), &getter_over(items)).unwrap();
+        if keyed {
+            js_sys::Reflect::set(&props, &"key".into(), &"id".into()).unwrap();
+        }
+        let render = Closure::<dyn Fn() -> JsValue>::new(move || {
+            let c = c.clone();
+            signals::create_binding(
+                Closure::<dyn Fn() -> JsValue>::new(move || {
+                    read_signal(shared);
+                    c.set([c.get()[0] + 1, c.get()[1]]);
+                    let c = c.clone();
+                    Closure::once_into_js(move || c.set([c.get()[0], c.get()[1] + 1]))
+                })
+                .into_js_value()
+                .unchecked_into(),
+                BindingTarget::Effect,
+            );
+            JsValue::UNDEFINED
+        })
+        .into_js_value();
+        js_sys::Reflect::set(&props, &"children".into(), &render).unwrap();
+        for_each(props.into()).unwrap();
+        counts
+    }
+
+    #[wasm_bindgen_test]
+    fn removed_items_stop_listening_and_run_their_cleanup() {
+        for keyed in [true, false] {
+            let items = create_signal(js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into());
+            let shared = create_signal(0.into());
+            let counts = counted_list(items, shared, keyed);
+            write_signal(items, js_sys::Array::new().into());
+            assert_eq!(counts.get(), [2, 2]);
+            write_signal(shared, 1.into());
+            assert_eq!(counts.get(), [2, 2]);
+
+            let in_use = signals::counts();
+            for _ in 0..20 {
+                write_signal(items, js_sys::Array::of2(&keyed_item("a"), &keyed_item("b")).into());
+                write_signal(items, js_sys::Array::new().into());
+            }
+            assert_eq!(signals::counts(), in_use);
+        }
     }
 }

@@ -50,7 +50,7 @@ pub fn e(tag: JsValue, props: JsValue, children: js_sys::Array) -> Result<JsValu
             };
             js_sys::Reflect::set(&merged, &"children".into(), &value)?;
         }
-        let _frame = trace::push(trace::function_name(component));
+        let _frame = trace::push(component);
         return component.call1(&JsValue::NULL, &merged);
     }
 
@@ -76,28 +76,61 @@ pub fn fragment(props: JsValue) -> Result<web_sys::DocumentFragment, JsValue> {
     dom::create_fragment(&list)
 }
 
-/// Runs the component once and mounts the resulting tree into `container`.
+/// Groups several writes: what shows them updates once, when `fn` returns.
+/// Getters read inside are always current. Returns what `fn` returns.
 #[wasm_bindgen]
-pub fn render(component: &js_sys::Function, container: &JsValue) -> Result<(), JsValue> {
+pub fn batch(run: &js_sys::Function) -> Result<JsValue, JsValue> {
+    signals::batch(|| run.call0(&JsValue::NULL))
+}
+
+/// Runs the component once and mounts the resulting tree into `container`.
+///
+/// Returns a function that takes the tree out again: it removes the nodes,
+/// runs the cleanups and stops everything the component created.
+#[wasm_bindgen]
+pub fn render(component: &js_sys::Function, container: &JsValue) -> Result<js_sys::Function, JsValue> {
     let Some(container) = container.dyn_ref::<web_sys::Element>() else {
         return Err(JsValue::from_str(
             "chroma: render() requires an Element as the container (did the selector return null?)",
         ));
     };
 
-    let _frame = trace::push(trace::function_name(component));
-    let root = component.call1(&JsValue::NULL, &js_sys::Object::new())?;
-    let Some(node) = root.dyn_ref::<web_sys::Node>() else {
-        return Err(JsValue::from_str(
-            "chroma: the root component did not return a DOM node",
-        ));
-    };
-
-    container.append_child(node)?;
-
-    // DOM mounted: now the layout effects run (before paint).
-    signals::flush_layout_effects();
-    Ok(())
+    // The layout effects run when `nested` ends: with the DOM mounted, before paint.
+    signals::nested(|| {
+        let _frame = trace::push(component);
+        let scope = signals::create_root();
+        let mounted = scope.run(|| {
+            let root = component.call1(&JsValue::NULL, &js_sys::Object::new())?;
+            let Some(node) = root.dyn_ref::<web_sys::Node>() else {
+                return Err(JsValue::from_str("chroma: the root component did not return a DOM node"));
+            };
+            // a fragment is empty once mounted: remember what it held
+            let nodes = if node.node_type() == web_sys::Node::DOCUMENT_FRAGMENT_NODE {
+                js_sys::Array::from(&node.child_nodes())
+            } else {
+                js_sys::Array::of1(node)
+            };
+            container.append_child(node)?;
+            Ok(nodes)
+        });
+        let nodes = match mounted {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                scope.dispose();
+                return Err(err);
+            }
+        };
+        let unmount = Closure::<dyn Fn()>::new(move || {
+            scope.dispose();
+            for node in nodes.iter() {
+                let node: web_sys::Node = node.unchecked_into();
+                if let Some(parent) = node.parent_node() {
+                    parent.remove_child(&node).ok();
+                }
+            }
+        });
+        Ok(unmount.into_js_value().unchecked_into())
+    })
 }
 
 #[cfg(test)]
@@ -206,4 +239,7 @@ mod tests {
 
 #[cfg(feature = "perf-probe")]
 #[wasm_bindgen(js_name = perfRuntimeCounts)]
-pub fn perf_counts() -> js_sys::Array { signals::perf_counts() }
+pub fn perf_counts() -> js_sys::Array {
+    let [signals, bindings] = signals::counts();
+    js_sys::Array::of2(&(signals as f64).into(), &(bindings as f64).into())
+}

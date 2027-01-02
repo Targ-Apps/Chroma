@@ -2,18 +2,19 @@
 
 use wasm_bindgen::prelude::*;
 
-use crate::signals;
+use crate::signals::{self, OwnedSignal};
 
 /// Reducer-driven state: `[getter, dispatch]`. `dispatch(action)` computes the
 /// next state with `reducer(current, action)` and notifies subscribers.
 #[wasm_bindgen(js_name = useReducer)]
 pub fn hook_reducer(reducer: js_sys::Function, initial: JsValue) -> js_sys::Array {
-    let id = signals::create_signal(initial);
+    let signal = OwnedSignal::new(initial);
+    let id = signal.id();
 
-    let getter =
-        Closure::<dyn Fn() -> JsValue>::new(move || signals::read_signal(id)).into_js_value();
+    let getter = signals::getter(signal.clone());
 
     let dispatch = Closure::<dyn Fn(JsValue)>::new(move |action: JsValue| {
+        let _ = &signal; // dispatch keeps it alive too
         let current = signals::peek_signal(id);
         match reducer.call2(&JsValue::NULL, &current, &action) {
             Ok(next) => signals::write_signal(id, next),
