@@ -1,4 +1,4 @@
-import { hookState, useEffect, e } from "../../pkg/chroma.js";
+import { hookState, useEffect, e, For, Show } from "../../pkg/chroma.js";
 import { getFs } from "../storage.chr";
 
 export function FileExplorer() {
@@ -61,11 +61,10 @@ export function FileExplorer() {
             }
             await fs.writeFile(path, content());
             setStatus(`Wrote ${path}`);
-            if (path.includes("/")) {
-                const parent = path.slice(0, path.lastIndexOf("/"));
-                setCurrentPath(parent);
-            }
-            await refresh();
+            const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+            // Changing the folder lists it; in the same one, list it again.
+            if (parent === currentPath()) await refresh();
+            else setCurrentPath(parent);
         } catch (error) {
             setStatus(error instanceof Error ? error.message : String(error));
         } finally {
@@ -119,49 +118,40 @@ export function FileExplorer() {
             e(
                 "div",
                 { class: "row" },
-                currentPath()
-                    ? e("button", { class: "secondary", onClick: () => goUp() }, "↑ Up")
-                    : null,
+                e(Show, { when: currentPath }, () =>
+                    e("button", { class: "secondary", onClick: () => goUp() }, "↑ Up"),
+                ),
                 e("button", { class: "secondary", onClick: () => refresh() }, "Refresh"),
                 e("span", { class: "status" }, () => `Path: /${currentPath()}`),
             ),
-            loading()
-                ? e("p", { class: "status" }, "Loading…")
-                : e(
-                      "ul",
-                      { class: "file-list" },
-                      entries().map((entry) =>
-                          e(
-                              "li",
-                              null,
-                              e("span", { class: "kind" }, entry.kind),
-                              e(
-                                  "button",
-                                  {
-                                      class: "path-btn",
-                                      onClick: () => openEntry(entry),
-                                  },
-                                  entry.name,
-                              ),
-                          ),
-                      ),
-                  ),
+            e(
+                "ul",
+                { class: "file-list", "aria-busy": () => String(loading()) },
+                e(For, {
+                    each: entries,
+                    children: (entry) =>
+                        e(
+                            "li",
+                            null,
+                            e("span", { class: "kind" }, entry.kind),
+                            e("button", { class: "path-btn", onClick: () => openEntry(entry) }, entry.name),
+                        ),
+                }),
+            ),
         ),
         e(
             "section",
             null,
             e("h2", null, "Preview"),
-            selectedPath()
-                ? e("p", { class: "status" }, selectedPath)
-                : e("p", { class: "status" }, "Select a file to preview"),
+            e("p", { class: "status" }, () => selectedPath() || "Select a file to preview"),
             e("div", { class: "preview" }, () => preview() || "—"),
-            selectedPath()
-                ? e(
-                      "div",
-                      { class: "row", style: { marginTop: "0.5rem" } },
-                      e("button", { class: "secondary", onClick: () => deleteSelected() }, "Delete file"),
-                  )
-                : null,
+            e(Show, { when: selectedPath }, () =>
+                e(
+                    "div",
+                    { class: "row", style: "margin-top: 0.5rem" },
+                    e("button", { class: "secondary", onClick: () => deleteSelected() }, "Delete file"),
+                ),
+            ),
         ),
         e(
             "section",
@@ -174,12 +164,10 @@ export function FileExplorer() {
                 onInput: (event) => setFilename(event.target.value),
             }),
             e("label", null, "Content"),
-            e("textarea", {
-                value: content,
-                onInput: (event) => setContent(event.target.value),
-            }),
+            // The text of a <textarea> is its content, not a `value` attribute.
+            e("textarea", { onInput: (event) => setContent(event.target.value) }, content()),
             e("button", { onClick: () => writeFile() }, "Save"),
         ),
-        status() ? e("p", { class: "status" }, status) : null,
+        e("p", { class: "status", role: "status" }, status),
     );
 }

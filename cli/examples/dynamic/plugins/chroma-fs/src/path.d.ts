@@ -1,0 +1,11 @@
+export declare function normalizePath(path: string): string;
+export declare function joinPath(base: string, path: string): string;
+export declare function parentPath(path: string): string;
+export declare function baseName(path: string): string;
+export declare function childPath(parent: string, name: string): string;
+export declare function isDirectChild(parent: string, candidate: string): boolean;
+export declare function stripLeadingSlash(path: string): string;
+export declare function stripTrailingSlash(path: string): string;
+export declare function directoryPrefix(path: string): string;
+export declare function toText(data: string | Uint8Array): string;
+export declare function toBytes(data: string | Uint8Array): Uint8Array;

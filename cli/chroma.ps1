@@ -489,6 +489,8 @@ function Install-Chroma {
     if ($monorepoMode -and (Test-Path $ChromaTemplates)) { Remove-Item -Recurse -Force $ChromaTemplates }
     New-Item -ItemType Directory -Force -Path $ChromaTemplates | Out-Null
     Copy-Item -Recurse -Force (Join-Path $CliDir "examples/*") $ChromaTemplates
+    # Pictures of visual tests belong to the machine that took them: each app stores its own on its first run.
+    Get-ChildItem $ChromaTemplates -Recurse -Directory -Filter "__visual__" | Remove-Item -Recurse -Force
     Ok "Templates ready at $ChromaTemplates (static, dynamic, standard)"
 
     $legacyBundled = Join-Path $CliDir "legacy-libs/registry.json"

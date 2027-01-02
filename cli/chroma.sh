@@ -662,6 +662,8 @@ cmd_install() {
     rm -rf "$CHROMA_TEMPLATES"
     mkdir -p "$CHROMA_TEMPLATES"
     cp -R "$CLI_DIR/examples/." "$CHROMA_TEMPLATES/"
+    # Pictures of visual tests belong to the machine that took them: each app stores its own on its first run.
+    find "$CHROMA_TEMPLATES" -type d -name __visual__ -prune -exec rm -rf {} +
     ok "Templates ready at $CHROMA_TEMPLATES (static, dynamic, standard)"
 
     # The CLI package ships its schemas; inside the monorepo the canonical catalog is the docs one, so a
